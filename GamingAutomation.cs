@@ -182,7 +182,7 @@ class Config
     public string Hotkey = "ctrl+alt+p";
     public bool AutoPolling = true;
     public int GameRate = Pulsar.R4000, IdleRate = Pulsar.R1000;
-    public int StartupDelay = 15, PollSeconds = 5, BatteryWarn = 20;
+    public int StartupDelay = 15, PollSeconds = 5, BatteryWarn = 20, GameSettleSeconds = 20, AltTabAfterSeconds = 60;
     public double ChimeVolume = 0.25, ClipVolume = 0.35;
     public bool ClipSound = true, SceneSwitching = true, SceneSound = true, MicCheck = true;
     public string MicInput = "Mic/Aux";
@@ -213,6 +213,8 @@ class Config
                 case "gamerate": c.GameRate = Pulsar.CodeFor(v, c.GameRate); break;
                 case "idlerate": c.IdleRate = Pulsar.CodeFor(v, c.IdleRate); break;
                 case "startupdelayseconds": int.TryParse(v, out c.StartupDelay); break;
+                case "gamesettleseconds": int.TryParse(v, out c.GameSettleSeconds); break;
+                case "alttabafterseconds": int.TryParse(v, out c.AltTabAfterSeconds); break;
                 case "pollseconds": int.TryParse(v, out c.PollSeconds); if (c.PollSeconds < 1) c.PollSeconds = 1; break;
                 case "batterywarnpercent": int.TryParse(v, out c.BatteryWarn); break;
                 case "chimevolume": double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out c.ChimeVolume); break;
@@ -252,7 +254,10 @@ static class Log
             try
             {
                 string p = Path.Combine(Program.Dir, "GamingAutomation.log");
-                File.AppendAllText(p, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + msg + Environment.NewLine);
+                // Write-through + flush: each line reaches the disk immediately, so it survives a system freeze.
+                var bytes = Encoding.UTF8.GetBytes(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + msg + Environment.NewLine);
+                using (var fs = new FileStream(p, FileMode.Append, FileAccess.Write, FileShare.ReadWrite, 4096, FileOptions.WriteThrough))
+                { fs.Write(bytes, 0, bytes.Length); fs.Flush(true); }
                 var fi = new FileInfo(p);
                 if (fi.Length > 512 * 1024) { var keep = File.ReadAllLines(p).Reverse().Take(1000).Reverse().ToArray(); File.WriteAllLines(p, keep); }
             }
@@ -281,6 +286,9 @@ class TrayApp : ApplicationContext
     volatile bool charging;
     int warnedLevel = 101;                // lowest battery level we've already warned about
     volatile string gameName = null;      // null = no game
+    long gameSinceTicks;                  // when the current game was detected
+    volatile bool gamePollingPending;     // 4K switch waiting for the game to settle
+    double GameSeconds() { return gameName == null ? 0 : (DateTime.Now - new DateTime(Interlocked.Read(ref gameSinceTicks))).TotalSeconds; }
     volatile int exitLagState = 0;        // 0 unknown, 1 signed in, 2 not signed in, 3 not running
     Icon currentIcon;
 
@@ -544,10 +552,15 @@ class TrayApp : ApplicationContext
 
     // Automatic change (game start/close). If the mouse is asleep, wantedRate stays set and the watcher
     // tries once per tick until it works. Setting a fixed target is idempotent, so nothing piles up.
+    int lastAutoLogTarget = -1; DateTime lastAutoLogAt = DateTime.MinValue;
+
     void Auto(int target)
     {
         wantedRate = target; Redraw();
         int before = knownRate;
+        // Breadcrumb before touching the device: first attempt, then at most once a minute while retrying.
+        if (target != lastAutoLogTarget || (DateTime.Now - lastAutoLogAt).TotalSeconds >= 60)
+        { Log.Write("auto: setting mouse to " + Pulsar.Describe(target) + "..."); lastAutoLogTarget = target; lastAutoLogAt = DateTime.Now; }
         int after = Pulsar.Set(target);
         if (wantedRate != target) return;   // user changed it manually in the meantime
         if (after >= 0) knownRate = after;
@@ -575,17 +588,25 @@ class TrayApp : ApplicationContext
                 string game = Games.FindRunning(cfg);
                 if (game != null && last == null)
                 {
-                    Log.Write("game detected: " + game);
+                    Log.Write("game detected: " + game + " (mouse change in " + cfg.GameSettleSeconds + " s, once it has settled)");
+                    gameSinceTicks = DateTime.Now.Ticks;
                     gameName = game; Redraw();
                     StartObs();
                     StartExitLag();
-                    ThreadPool.QueueUserWorkItem(_ => { Thread.Sleep(4000); CheckExitLag(true); });
-                    if (cfg.AutoPolling) Enqueue(delegate { Auto(cfg.GameRate); });                }
+                    ThreadPool.QueueUserWorkItem(_ => { Thread.Sleep(Math.Max(4, cfg.GameSettleSeconds) * 1000); CheckExitLag(true); });
+                    gamePollingPending = cfg.AutoPolling;
+                }
                 else if (game == null && last != null)
                 {
                     Log.Write("game closed: " + last);
-                    gameName = null; Redraw();
+                    gameName = null; gamePollingPending = false; Redraw();
                     if (cfg.AutoPolling) Enqueue(delegate { Auto(cfg.IdleRate); });
+                }
+                // Leave the mouse alone while a game (and its anti-cheat) starts up; switch once it has settled.
+                if (gamePollingPending && gameName != null && GameSeconds() >= cfg.GameSettleSeconds)
+                {
+                    gamePollingPending = false;
+                    Enqueue(delegate { Auto(cfg.GameRate); });
                 }
                 else if (game != null && game != last) { gameName = game; Redraw(); }
                 last = game;
@@ -624,9 +645,12 @@ class TrayApp : ApplicationContext
             try
             {
                 if (!cfg.SceneSwitching) { applied = null; continue; }
-                string w = gameName != null && Games.GameInFront(cfg) ? "game" : "desktop";
+                // Game scene as soon as a game is detected (screen capture off before the game sets up its display),
+                // and for its first AltTabAfterSeconds. After that: game scene only while the game window is in front.
+                string w = gameName != null && (GameSeconds() < cfg.AltTabAfterSeconds || Games.GameInFront(cfg)) ? "game" : "desktop";
                 if (w != want) { want = w; wantSince = DateTime.Now; }
-                bool stable = (DateTime.Now - wantSince).TotalSeconds >= 1.5;
+                // Going to the game scene happens immediately; going back to the desktop needs 1.5 s (no flicker on alt-tab).
+                bool stable = want == "game" || (DateTime.Now - wantSince).TotalSeconds >= 1.5;
 
                 if (!ObsRunning()) { if (obs.Connected) obs.Dispose(); applied = null; SetObsStatus("OBS not running"); continue; }
                 if (!obs.Connected)
@@ -675,11 +699,12 @@ class TrayApp : ApplicationContext
         {
             try
             {
-                if (!cfg.MicCheck || !ObsRunning())
+                // Also paused for the first minute of a game, so nothing extra is touching audio devices while it starts up.
+                if (!cfg.MicCheck || !ObsRunning() || (gameName != null && GameSeconds() < cfg.AltTabAfterSeconds))
                 {
                     if (win != null) { win.Dispose(); win = null; winDevice = null; }
                     if (meters.Connected) meters.Dispose();
-                    SetMicStatus(cfg.MicCheck ? "OBS not running" : "check off");
+                    SetMicStatus(!cfg.MicCheck ? "check off" : !ObsRunning() ? "OBS not running" : "paused while the game starts");
                     Thread.Sleep(2000); continue;
                 }
                 if (!meters.Connected)
@@ -769,6 +794,7 @@ class TrayApp : ApplicationContext
 
     void ApplyScene(string want)
     {
+        Log.Write("OBS: switching to " + (want == "game" ? cfg.GameScene : cfg.DesktopScene) + "...");   // breadcrumb
         if (want == "game")
         {
             obs.Request("SetInputMute", new Dictionary<string, object> { { "inputName", cfg.DesktopAudio }, { "inputMuted", true } });
@@ -783,15 +809,30 @@ class TrayApp : ApplicationContext
         SetObsStatus(want == "game" ? "game scene" : "desktop scene");
     }
 
-    // Creates the desktop scene with a capture of the primary monitor if it doesn't exist yet.
+    // Creates the desktop scene with a capture of the primary monitor if it doesn't exist yet, and makes sure the
+    // capture uses Windows Graphics Capture (method 2) rather than DXGI desktop duplication, which copes worse
+    // with games switching in and out of exclusive fullscreen.
     void EnsureDesktopScene()
     {
+        const string input = "Desktop Display";
         var list = obs.Request("GetSceneList");
         var scenes = ((System.Collections.ArrayList)list["scenes"]).Cast<Dictionary<string, object>>().Select(s => (string)s["sceneName"]).ToList();
-        if (scenes.Contains(cfg.DesktopScene)) return;
+        if (scenes.Contains(cfg.DesktopScene))
+        {
+            try
+            {
+                var cur = (Dictionary<string, object>)obs.Request("GetInputSettings", new Dictionary<string, object> { { "inputName", input } })["inputSettings"];
+                if (!cur.ContainsKey("method") || Convert.ToInt32(cur["method"]) != 2)
+                {
+                    obs.Request("SetInputSettings", new Dictionary<string, object> { { "inputName", input }, { "inputSettings", new Dictionary<string, object> { { "method", 2 } } } });
+                    Log.Write("OBS: desktop capture switched to Windows Graphics Capture");
+                }
+            }
+            catch { }   // user renamed/replaced the source: leave it alone
+            return;
+        }
         Log.Write("OBS: creating scene '" + cfg.DesktopScene + "' with a main-monitor capture");
         obs.Request("CreateScene", new Dictionary<string, object> { { "sceneName", cfg.DesktopScene } });
-        const string input = "Desktop Display";
         try
         {
             obs.Request("CreateInput", new Dictionary<string, object> { { "sceneName", cfg.DesktopScene }, { "inputName", input },
@@ -805,7 +846,7 @@ class TrayApp : ApplicationContext
             var primary = items.FirstOrDefault(i => ((string)i["itemName"]).IndexOf("primary", StringComparison.OrdinalIgnoreCase) >= 0) ?? items.FirstOrDefault();
             if (primary != null)
             {
-                obs.Request("SetInputSettings", new Dictionary<string, object> { { "inputName", input }, { "inputSettings", new Dictionary<string, object> { { "monitor_id", primary["itemValue"] } } } });
+                obs.Request("SetInputSettings", new Dictionary<string, object> { { "inputName", input }, { "inputSettings", new Dictionary<string, object> { { "monitor_id", primary["itemValue"] }, { "method", 2 } } } });
                 Log.Write("OBS: desktop scene captures " + primary["itemName"]);
             }
         }

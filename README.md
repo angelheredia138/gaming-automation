@@ -42,7 +42,7 @@ Right-click for status (game, mouse, battery, ExitLag, OBS scene, mic) and toggl
 | Rising two notes / falling two notes | Switched to 4000 Hz / 1000 Hz |
 | Single low tone | Mouse asleep, nothing changed / a clip didn't finish saving |
 | Bright bell | OBS started saving a clip |
-| Three quick rising notes | OBS switched desktop → game scene |
+| Three quick rising notes / three quick falling notes | OBS switched desktop → game scene / game → desktop scene |
 | Two even beeps | Mouse battery low |
 | Three falling notes | ExitLag not signed in / not running |
 | Two falling notes | OBS isn't hearing your mic (even after the automatic reset) |

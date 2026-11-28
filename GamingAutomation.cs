@@ -667,7 +667,11 @@ class TrayApp : ApplicationContext
                 if (stable && want != applied)
                 {
                     ApplyScene(want);
-                    if (want == "game" && applied == "desktop" && cfg.SceneSound) Sound.ToGame();   // not on first connect
+                    if (cfg.SceneSound && applied != null)   // not on first connect
+                    {
+                        if (want == "game" && applied == "desktop") Sound.ToGame();
+                        else if (want == "desktop" && applied == "game") Sound.ToDesktop();
+                    }
                     applied = want;
                 }
             }
@@ -1268,6 +1272,7 @@ static class Sound
     public static void Alert()  { Play(new[] { 740.0, 740.0 }, 120); }    // low battery
     public static void ExitLagProblem() { Play(new[] { 784.0, 622.0, 494.0 }, 130); }   // ExitLag not signed in / not running
     public static void ToGame()  { Play(new[] { 587.0, 784.0, 988.0 }, 70); }          // OBS switched desktop -> game scene
+    public static void ToDesktop() { Play(new[] { 988.0, 784.0, 587.0 }, 70); }        // OBS switched game -> desktop scene
     public static void MicProblem() { Play(new[] { 440.0, 330.0 }, 150); }             // OBS isn't hearing the mic
 
     // Clip saved: a short bell (two bright partials with a quick exponential decay).

@@ -1,0 +1,143 @@
+# Gaming Automation
+
+A small Windows tray app that automates the routine stuff before and during gaming:
+
+- **OBS** starts at login, minimized to the tray, **replay buffer already running**, as admin, with no UAC prompt.
+- **Pulsar mouse polling rate** switches to **4000 Hz when a game starts** and back to **1000 Hz when it closes**, plus a hotkey to toggle it.
+- **OBS scenes switch by themselves**: game scene while a game is in front, a desktop scene (with desktop audio on) when you're on the desktop or alt-tabbed.
+- **Audio cues** instead of popups mid-game: clip-saved ding, scene-switch chime, low-battery and problem tones.
+- **Watchdogs** for the things that silently break: ExitLag not signed in, OBS not hearing the mic, a clip that didn't finish saving, mouse battery low.
+
+It never takes focus or draws over a fullscreen game. Everything is one ~50 KB exe built from a single C# file with the compiler that ships with Windows. There's nothing to install and no runtime to download.
+
+> Built in one long session with Claude (Claude Code), starting from "I always do these steps by hand when I game, can we automate it?". The [how it was built](#how-it-was-built) section tells the story.
+
+---
+
+## What it does
+
+| Feature | How it works |
+|---|---|
+| **OBS at login** | A scheduled task runs `obs64.exe --startreplaybuffer --minimize-to-tray --disable-shutdown-check` with *highest privileges*. That's how OBS runs as admin without a UAC prompt, and admin mode gives OBS GPU priority while a game is running. |
+| **Game detection** | Every 5 s it checks running processes. A game is any program running from a game library folder (Steam, Epic, Riot, Ubisoft) or listed by name. Helpers like crash reporters, anti-cheat and launchers are ignored, and so are non-games inside those folders (Wallpaper Engine, for example). Games are detected as soon as the process starts, before the window appears. |
+| **Mouse 4K / 1K** | It talks straight to the Pulsar receiver over USB HID, using the same commands the official Pulsar app sends. See [`docs/PULSAR-PROTOCOL.md`](docs/PULSAR-PROTOCOL.md). Every change is read back from the mouse to confirm it. |
+| **Hotkey** | `Ctrl+Alt+P` toggles 1000 ↔ 4000 Hz from anywhere, including in games. Tip: in the Pulsar app, bind a mouse button to that key combo to get a 2-rate polling button. The mouse's own polling button cycles through every rate (250 to 8000). |
+| **Sleeping mouse** | If the mouse is asleep, a hotkey press is **cancelled** (low tone) rather than queued, so presses can't flood in when it wakes. Automatic game start/stop changes retry until the mouse wakes (they set a fixed rate, so retrying is harmless). |
+| **Battery** | It reads the battery level and charging state from the mouse every 30 s. Warns at 20 % and 10 % unless charging. |
+| **OBS scenes** | Over OBS's built-in websocket: game window in front → your game scene, *Desktop Audio* muted. Anything else → **Desktop** scene (main-monitor capture, created automatically), *Desktop Audio* on. A change has to hold for 1.5 s, so quick alt-tabs don't flicker. |
+| **Clip ding** | It watches OBS's recording folder. A new `Replay…` file means OBS started saving: **ding**. If the file never finishes or ends up empty: low tone. |
+| **Mic watchdog** | Fixes a known OBS quirk: the mic is selected but OBS receives nothing until you switch the device to *Default* and back. The app compares Windows' mic level with OBS's mic meter. If Windows hears the mic but OBS reads exactly zero for ~4 s, it does that Default-and-back switch for you, and warns if that doesn't help. A deliberately muted mic (in OBS, in Windows, or on the mic itself) reads zero in Windows too, so it never warns. |
+| **ExitLag** | Checks that ExitLag is running and has a saved login: it looks for a token entry in ExitLag's local database and never reads its value. If you're signed out, you get a warning tone. |
+
+### Tray icon
+
+`1K` / `4K` shows the current polling rate. **Green** = a game is running. **Red dot** = ExitLag problem. **Orange bar** = mouse battery low.
+Right-click for status (game, mouse, battery, ExitLag, OBS scene, mic) and toggles. Double-click also opens the menu.
+
+### Sounds
+
+| Sound | Meaning |
+|---|---|
+| Rising two notes / falling two notes | Switched to 4000 Hz / 1000 Hz |
+| Single low tone | Mouse asleep, nothing changed / a clip didn't finish saving |
+| Bright bell | OBS started saving a clip |
+| Three quick rising notes | OBS switched desktop → game scene |
+| Two even beeps | Mouse battery low |
+| Three falling notes | ExitLag not signed in / not running |
+| Two falling notes | OBS isn't hearing your mic (even after the automatic reset) |
+
+### Popups
+
+Small, click-through, and **can't take focus**. They're never shown while something fullscreen is in front: in-game you only hear the sound, and important messages wait until you're back on the desktop. Windows' own notifications aren't used.
+
+---
+
+## Setting up on a (new) PC
+
+Requirements: Windows 10/11 (the .NET Framework 4.8 it uses is built in), OBS Studio 28+, optionally a Pulsar mouse and ExitLag.
+
+1. Install OBS. In **Settings → Output → Replay Buffer**, enable it and set a save hotkey.
+2. Get this repo onto the PC (`git clone`, or *Code → Download ZIP* and unzip it somewhere permanent, e.g. `C:\Users\<you>\GamingAutomation`).
+3. Close OBS, then run:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\Install.ps1
+   ```
+   Approve the one admin prompt. It builds the exe, creates both startup tasks, turns on OBS's websocket, and starts the tray app. If OBS lives somewhere unusual, add `-ObsPath "D:\path\to\obs64.exe"`.
+4. Edit `GamingAutomation.ini` to match your games, scene names and hotkey. Then use tray icon → **Restart (reload settings)**.
+
+If Windows Firewall asks whether OBS may use the network when its websocket starts, you can click **Cancel**. The tray app connects from the same PC, which the firewall doesn't block.
+
+To uninstall, delete the two scheduled tasks (`GamingAutomation - OBS`, `GamingAutomation - Tray`) in Task Scheduler, then delete the folder.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `GamingAutomation.cs` | The whole app (tray UI, game watcher, Pulsar HID protocol, OBS websocket client, mic meter, sounds) |
+| `GamingAutomation.ini` | Settings, all commented |
+| `Install.ps1` | One-step setup for a new PC (build + tasks + OBS websocket) |
+| `build.cmd` | Quick rebuild after editing the code (stops the running app, compiles) |
+| `docs/PULSAR-PROTOCOL.md` | The reverse-engineered Pulsar mouse protocol |
+
+## Command-line helpers
+
+```
+GamingAutomation.exe polling get | 1000 | 4000 | toggle | battery
+GamingAutomation.exe micdebug     # 10 s of Windows vs OBS mic levels, side by side
+GamingAutomation.exe micreset     # run the mic fix once, then micdebug
+GamingAutomation.exe popuptest    # popup focus test + fullscreen detection test
+GamingAutomation.exe gametest     # waits for VALORANT in front, forces 3 popups over it, checks focus is kept
+```
+Results go to `GamingAutomation.log` next to the exe.
+
+## Performance (measured)
+
+On an i5-13400F / RTX 4060:
+
+| | CPU | GPU | RAM |
+|---|---|---|---|
+| Tray app | ~0.7 % of one core (0.05 % of the CPU) | none | ~60 MB |
+| OBS replay buffer, 1080p120, NVENC | small | ~4 % 3D | ~270 MB |
+
+It has no measurable effect on game FPS. The desktop scene's display capture switches itself off while the game scene is live.
+
+OBS encoder settings used: NVENC H.264, CQP 19, **preset P4**, **multipass off**, tune HQ, 2 B-frames. Going from P5 + two-pass to that cut the encoder chip's load from 43 % to 24 % with no visible quality loss.
+
+## Troubleshooting
+
+- **No tray icon after login:** check Task Scheduler → `GamingAutomation - Tray` → History. (A plain *Run* registry entry was tried first and Windows silently skipped it, hence the scheduled task.)
+- **Scene switching / mic check say "not connected":** OBS → Tools → WebSocket Server Settings → *Enable WebSocket server* must be on.
+- **Polling changes don't confirm:** the mouse is probably asleep. Move it and try again.
+- **Anything else:** tray → *Open log*.
+
+---
+
+## How it was built
+
+The starting point: *"Detect when a game is open and set my Pulsar mouse to 4K, and when the computer starts, open OBS with the replay buffer on, minimized."*
+
+**OBS** was the easy part: OBS has command-line flags for all of it. The catch was that OBS was set to *run as administrator*, so launching it triggered a UAC prompt. The fix was a scheduled task with *run with highest privileges*: Windows starts those elevated without asking.
+
+**The mouse** was the hard part. The Pulsar software (a Qt app) has no command line, no per-game profiles, and no accessibility tree (it can't even be screenshotted from a script), so it couldn't be automated through its UI. Instead:
+1. [Frida](https://frida.re) was attached to the Pulsar app to log its `WriteFile`/`ReadFile` calls to the mouse's HID interface while the polling rate was switched 1000 → 4000 → 1000 by hand.
+2. That showed 17-byte reports with a simple `0x55 - sum` checksum. The polling write was `08 07 00 00 00 02 <rate> <0x55-rate> … <chk>`, where rate `0x01` = 1000 Hz and `0x20` = 4000 Hz.
+3. Reads only answered after sending the same "driver connected" flag the app sends at startup (`cmd 0x02`), and the tool restores that flag afterwards so it doesn't confuse the Pulsar app.
+4. Bugs found the hard way:
+   - A timed-out read that's left pending swallows the next reply (fixed by keeping a single outstanding read).
+   - The mouse sleeps after idling, so commands sent then are lost. Hotkey presses now cancel instead of queueing.
+5. The same capture revealed the battery report (`cmd 0x04`: percent, charging flag, millivolts), which became the low-battery warning.
+
+**ExitLag** already had its own start-minimized task. "Am I actually signed in?" is answered by checking for a saved token row in its local SQLite database (read with Windows' built-in `winsqlite3.dll`, value never touched).
+
+**Popups vs. games:** Windows notifications were turned off on this PC, so the app draws its own: no-activate, click-through windows. A test forced popups over VALORANT and confirmed focus was never taken (3/3). But VALORANT runs in exclusive fullscreen, where nothing can draw over the game, so the final choice was **sounds only in game**, with popups waiting for the desktop. An in-game overlay would need injecting into the game process, and that was ruled out because of anti-cheat (Vanguard).
+
+**Later additions:**
+- the clip-saved ding
+- OBS scene switching over obs-websocket v5
+- the mic watchdog. A side-by-side level measurement showed OBS's meter reports the input **before** filters, so even a noise-gated mic shows its noise floor. That makes "OBS reads exactly zero while Windows hears the mic" a reliable sign it's stuck, without needing you to talk.
+
+**Performance was measured at each step.** One regression was caught this way: listing processes 20 times a second cost 7 % of a core, and caching it brought that down to 0.7 %.
+
+## Disclaimer
+
+Unofficial, not affiliated with Pulsar, OBS or ExitLag. The Pulsar protocol notes come from observing the official app talking to one mouse (a Pulsar wireless mouse on the 8K receiver). Other models may differ. Use at your own risk.

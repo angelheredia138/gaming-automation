@@ -1,0 +1,7 @@
+# build output
+*.exe
+# runtime logs (game times, clip names)
+*.log
+# backups
+*.bak
+*.before-*

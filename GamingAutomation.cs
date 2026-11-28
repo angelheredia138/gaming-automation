@@ -288,6 +288,7 @@ class TrayApp : ApplicationContext
     volatile string gameName = null;      // null = no game
     long gameSinceTicks;                  // when the current game was detected
     volatile bool gamePollingPending;     // 4K switch waiting for the game to settle
+    volatile bool firstScanDone;          // the watcher has checked for running games at least once
     double GameSeconds() { return gameName == null ? 0 : (DateTime.Now - new DateTime(Interlocked.Read(ref gameSinceTicks))).TotalSeconds; }
     volatile int exitLagState = 0;        // 0 unknown, 1 signed in, 2 not signed in, 3 not running
     Icon currentIcon;
@@ -575,16 +576,17 @@ class TrayApp : ApplicationContext
     // ---- watcher
     void WatchLoop()
     {
-        Log.Write("waiting " + cfg.StartupDelay + "s before starting OBS");
-        Thread.Sleep(Math.Max(0, cfg.StartupDelay) * 1000);
-        StartObs();
-        CheckExitLag(false);
+        // Games are checked right away (so a restart mid-game doesn't flip OBS to the desktop scene);
+        // only launching OBS waits StartupDelay after login.
+        Log.Write("OBS starts in " + cfg.StartupDelay + "s if it isn't running");
+        DateTime obsStartAt = DateTime.Now.AddSeconds(Math.Max(0, cfg.StartupDelay)); bool obsStarted = false;
         DateTime nextExitLagCheck = DateTime.Now.AddMinutes(5), nextRefresh = DateTime.Now.AddSeconds(30);
         string last = null;
         while (true)
         {
             try
             {
+                if (!obsStarted && DateTime.Now >= obsStartAt) { obsStarted = true; StartObs(); CheckExitLag(false); }
                 string game = Games.FindRunning(cfg);
                 if (game != null && last == null)
                 {
@@ -610,6 +612,7 @@ class TrayApp : ApplicationContext
                 }
                 else if (game != null && game != last) { gameName = game; Redraw(); }
                 last = game;
+                firstScanDone = true;
 
                 // retry a pending rate change (mouse was asleep)
                 if (wantedRate >= 0 && !deviceBusy && deviceQueue.Count == 0) { int w = wantedRate; Enqueue(delegate { if (wantedRate == w) Auto(w); }); }
@@ -645,6 +648,7 @@ class TrayApp : ApplicationContext
             try
             {
                 if (!cfg.SceneSwitching) { applied = null; continue; }
+                if (!firstScanDone) continue;   // don't pick a scene before we know whether a game is running
                 // Game scene as soon as a game is detected (screen capture off before the game sets up its display),
                 // and for its first AltTabAfterSeconds. After that: game scene only while the game window is in front.
                 string w = gameName != null && (GameSeconds() < cfg.AltTabAfterSeconds || Games.GameInFront(cfg)) ? "game" : "desktop";

@@ -5,7 +5,7 @@
     1. Builds GamingAutomation.exe from source (uses the C# compiler that ships with Windows).
     2. Creates the "GamingAutomation - OBS" task: starts OBS as admin, replay buffer on, minimized to tray,
        with no UAC prompt (OBS running as admin gets GPU priority while you game).
-    3. Creates the "GamingAutomation - Tray" task: starts the tray app 10 s after you log in.
+    3. Creates the "GamingAutomation - Tray" task: starts the tray app (as admin, no prompt) 10 s after you log in.
     4. Turns on OBS's built-in websocket server (needed for scene switching + mic watchdog) if OBS is closed.
     5. Starts the tray app.
 
@@ -62,7 +62,9 @@ Register-ScheduledTask -TaskName 'GamingAutomation - OBS' -Action $a -Principal 
 Step "Creating task 'GamingAutomation - Tray'"
 $a = New-ScheduledTaskAction -Execute "$here\GamingAutomation.exe" -WorkingDirectory $here
 $t = New-ScheduledTaskTrigger -AtLogOn -User $user; $t.Delay = 'PT10S'
-$p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+# Runs as admin: games like VALORANT run elevated, and Windows hides the keyboard (e.g. ExitLag's restart key)
+# from normal-level apps while an admin window is in front.
+$p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
 $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable
 Register-ScheduledTask -TaskName 'GamingAutomation - Tray' -Action $a -Trigger $t -Principal $p -Settings $s -Force `
     -Description 'Starts the Gaming Automation tray app at login.' | Out-Null

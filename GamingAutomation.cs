@@ -190,6 +190,7 @@ class Config
     public string ClipFolder = "", ClipPrefix = "Replay";
     public string ObsTask = "GamingAutomation - OBS", ObsProcess = "obs64";
     public string ExitLagTask = "", ExitLagProcess = "ExitLag";
+    public string ExitLagRestartKey = "";   // empty = read it from ExitLag's own settings
     public string ExitLagDb = Environment.ExpandEnvironmentVariables(@"%LOCALAPPDATA%\ExitLag\storage.db");
     public List<string> GameFolders = new List<string>(), IgnoreFolders = new List<string>(), GameProcesses = new List<string>();
     public string IgnorePattern = "crash|report|eac|easyanticheat|beservice|battleye|setup|redist|prereq|bootstrap|launcher|helper|updater|unins";
@@ -234,6 +235,7 @@ class Config
                 case "obsprocess": c.ObsProcess = v; break;
                 case "exitlagtask": c.ExitLagTask = v; break;
                 case "exitlagprocess": c.ExitLagProcess = v; break;
+                case "exitlagrestartkey": c.ExitLagRestartKey = v; break;
                 case "exitlagdb": c.ExitLagDb = v; break;
                 case "gamefolder": c.GameFolders.Add(v.TrimEnd('\\') + "\\"); break;
                 case "ignorefolder": c.IgnoreFolders.Add(v.TrimEnd('\\') + "\\"); break;
@@ -275,7 +277,7 @@ class TrayApp : ApplicationContext
     readonly SynchronizationContext ui;
     readonly HotkeyWindow hotkeyWin;
     readonly BlockingCollection<Action> deviceQueue = new BlockingCollection<Action>();
-    ToolStripMenuItem miGame, miMouse, miBattery, miExitLag, miObs, miMic, miAuto, miHotkey;
+    ToolStripMenuItem miGame, miMouse, miBattery, miExitLag, miObs, miMic, miAuto, miHotkey, miExitLagRestart;
     ClipWatcher clips;
 
     // state (written by worker threads, read by UI)
@@ -310,8 +312,8 @@ class TrayApp : ApplicationContext
         };
         Redraw();
 
-        hotkeyWin = new HotkeyWindow(delegate { Manual(-1); });
-        if (!hotkeyWin.Register(cfg.Hotkey)) { Log.Write("could not register hotkey " + cfg.Hotkey); NotifyImportant("hotkey", "Hotkey unavailable", cfg.Hotkey + " is taken by another app. Change Hotkey= in the settings.", Warn, null); }
+        hotkeyWin = new HotkeyWindow();
+        if (!hotkeyWin.Register(cfg.Hotkey, delegate { Manual(-1); })) { Log.Write("could not register hotkey " + cfg.Hotkey); NotifyImportant("hotkey", "Hotkey unavailable", cfg.Hotkey + " is taken by another app. Change Hotkey= in the settings.", Warn, null); }
 
         if (string.IsNullOrEmpty(cfg.ExitLagTask))   // ExitLag names its autostart task after your Windows account
             ThreadPool.QueueUserWorkItem(_ => { cfg.ExitLagTask = Tasks.FindByPrefix("exitlag-") ?? ""; Log.Write("ExitLag task: " + (cfg.ExitLagTask.Length > 0 ? "found" : "not found")); });
@@ -322,6 +324,7 @@ class TrayApp : ApplicationContext
         new Thread(WatchLoop) { IsBackground = true, Name = "watch" }.Start();
         new Thread(SceneLoop) { IsBackground = true, Name = "scenes" }.Start();
         new Thread(MicLoop) { IsBackground = true, Name = "mic" }.Start();
+        new Thread(ExitLagKeyLoop) { IsBackground = true, Name = "exitlagkey" }.Start();
         Log.Write("started (hotkey " + cfg.Hotkey + ", auto polling " + cfg.AutoPolling + ")");
     }
 
@@ -352,6 +355,8 @@ class TrayApp : ApplicationContext
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add("Start OBS", null, delegate { ThreadPool.QueueUserWorkItem(_ => StartObs()); });
         m.Items.Add("Check ExitLag login now", null, delegate { ThreadPool.QueueUserWorkItem(_ => CheckExitLag(true)); });
+        miExitLagRestart = new ToolStripMenuItem("Restart ExitLag routes", null, delegate { RestartExitLagRoutes(); });
+        m.Items.Add(miExitLagRestart);
         m.Items.Add("Open settings file", null, delegate { OpenFile(Config.PathOf()); });
         m.Items.Add("Open log", null, delegate { OpenFile(Path.Combine(Program.Dir, "GamingAutomation.log")); });
         m.Items.Add("Restart (reload settings)", null, delegate { Process.Start(Application.ExecutablePath); ExitApp(); });
@@ -446,6 +451,7 @@ class TrayApp : ApplicationContext
             miExitLag.Text = "ExitLag: " + ExitLagText();
             miObs.Text = "OBS: " + (cfg.SceneSwitching ? obsStatus : "scene switching off");
             miMic.Text = "Mic: " + micStatus;
+            miExitLagRestart.Text = "Restart ExitLag routes" + (string.IsNullOrEmpty(exitLagKey) ? "  (set a shortcut in ExitLag first)" : "   (" + exitLagKey.ToUpperInvariant() + ")");
         }, null);
     }
 
@@ -896,6 +902,63 @@ class TrayApp : ApplicationContext
         if (!Tasks.Run(cfg.ExitLagTask)) Log.Write("could not start ExitLag task '" + cfg.ExitLagTask + "'");
     }
 
+    // ExitLag's own "Shortcut to restart all connections" (ExitLag > Settings > General; internally "Tunnel Kick")
+    // closes the game's connections so they reconnect over fresh routes. You press that key yourself (or a mouse
+    // button bound to it): Vanguard blocks simulated key presses while VALORANT is in front, so the app never
+    // presses it during play. It only listens for the key and plays a chime, so you know it went through.
+    volatile string exitLagKey;   // e.g. "f8", read from ExitLag's settings (or ExitLagRestartKey=)
+    string ExitLagKey()
+    {
+        if (!string.IsNullOrEmpty(cfg.ExitLagRestartKey)) return cfg.ExitLagRestartKey;
+        return ExitLagLogin.ReadRestartKey(cfg.ExitLagDb);
+    }
+
+    void ExitLagKeyLoop()
+    {
+        DateTime nextRead = DateTime.MinValue; bool wasDown = false; uint vk = 0, mods = 0;
+        while (true)
+        {
+            try
+            {
+                if (DateTime.Now > nextRead)   // pick up changes to the shortcut in ExitLag
+                {
+                    string k = ExitLagKey();
+                    if (k != exitLagKey) { exitLagKey = k; Log.Write("ExitLag restart key: " + (k ?? "not set in ExitLag")); Redraw(); }
+                    HotkeyWindow.Parse(k, out mods, out vk);
+                    nextRead = DateTime.Now.AddMinutes(1);
+                }
+                if (vk == 0) { Thread.Sleep(1000); continue; }
+                bool down = KeySender.IsDown((int)vk) && KeySender.ModsMatch(mods);
+                if (down && !wasDown && Running(cfg.ExitLagProcess))
+                {
+                    Log.Write("ExitLag restart key pressed: routes restarting");
+                    Sound.Routes();
+                }
+                wasDown = down;
+            }
+            catch (Exception ex) { Log.Write("ExitLag key watch: " + ex.Message); Thread.Sleep(5000); }
+            Thread.Sleep(40);
+        }
+    }
+
+    // Tray menu: press the key for you. Fine from the desktop (the key watcher above plays the chime).
+    void RestartExitLagRoutes()
+    {
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            string k = exitLagKey;
+            if (string.IsNullOrEmpty(k))
+            {
+                Log.Write("ExitLag restart: no shortcut set in ExitLag");
+                Sound.Nope();
+                NotifyImportant("exitlagkey", "ExitLag shortcut not set up", "In ExitLag: Settings > General > Shortcut to restart all connections, pick a key (e.g. F8).", Warn, null);
+                return;
+            }
+            if (!Running(cfg.ExitLagProcess)) { Log.Write("ExitLag restart: ExitLag isn't running"); Sound.Nope(); return; }
+            if (!KeySender.Tap(k)) { Log.Write("ExitLag restart: Windows refused the key press"); Sound.Nope(); }
+        });
+    }
+
     void CheckExitLag(bool announceGood)
     {
         int prev = exitLagState;
@@ -1298,6 +1361,7 @@ static class Sound
     public static void ExitLagProblem() { Play(new[] { 784.0, 622.0, 494.0 }, 130); }   // ExitLag not signed in / not running
     public static void ToGame()  { Play(new[] { 587.0, 784.0, 988.0 }, 70); }          // OBS switched desktop -> game scene
     public static void ToDesktop() { Play(new[] { 988.0, 784.0, 587.0 }, 70); }        // OBS switched game -> desktop scene
+    public static void Routes()  { Play(new[] { 523.0, 659.0, 523.0, 659.0 }, 55); }   // ExitLag told to restart its routes
     public static void MicProblem() { Play(new[] { 440.0, 330.0 }, 150); }             // OBS isn't hearing the mic
 
     // Clip saved: a short bell (two bright partials with a quick exponential decay).
@@ -1376,15 +1440,18 @@ class HotkeyWindow : NativeWindow, IDisposable
 {
     [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hwnd, int id, uint mods, uint vk);
     [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hwnd, int id);
-    readonly Action onPress;
-    public HotkeyWindow(Action onPress) { this.onPress = onPress; CreateHandle(new CreateParams()); }
+    readonly Dictionary<int, Action> handlers = new Dictionary<int, Action>();
+    int nextId = 1;
+    public HotkeyWindow() { CreateHandle(new CreateParams()); }
 
-    public bool Register(string spec)
+    /// "ctrl+alt+p", "f8", "pause"... -> modifier flags + virtual-key code (vk 0 = not understood)
+    public static void Parse(string spec, out uint mods, out uint vk)
     {
-        uint mods = 0x4000, vk = 0;   // MOD_NOREPEAT
-        foreach (var part in spec.ToLowerInvariant().Split('+'))
+        mods = 0; vk = 0;
+        foreach (var part in (spec ?? "").ToLowerInvariant().Split('+'))
         {
             string p = part.Trim();
+            if (p == "") continue;
             if (p == "ctrl" || p == "control") mods |= 0x2;
             else if (p == "alt") mods |= 0x1;
             else if (p == "shift") mods |= 0x4;
@@ -1397,16 +1464,64 @@ class HotkeyWindow : NativeWindow, IDisposable
                 else { Keys parsed; if (Enum.TryParse(k, true, out parsed)) vk = (uint)parsed; }
             }
         }
-        return vk != 0 && RegisterHotKey(Handle, 1, mods, vk);
+    }
+
+    public bool Register(string spec, Action onPress)
+    {
+        uint mods, vk; Parse(spec, out mods, out vk);
+        if (vk == 0) return false;
+        int id = nextId++;
+        if (!RegisterHotKey(Handle, id, mods | 0x4000 /*MOD_NOREPEAT*/, vk)) return false;
+        handlers[id] = onPress;
+        return true;
     }
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == 0x0312) onPress();
+        Action a;
+        if (m.Msg == 0x0312 && handlers.TryGetValue(m.WParam.ToInt32(), out a)) a();
         base.WndProc(ref m);
     }
 
-    public void Dispose() { UnregisterHotKey(Handle, 1); DestroyHandle(); }
+    public void Dispose() { foreach (var id in handlers.Keys) UnregisterHotKey(Handle, id); DestroyHandle(); }
+}
+
+// Presses a key the way a keyboard would (so another app's global shortcut fires).
+static class KeySender
+{
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+    [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
+    [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public KEYBDINPUT ki; public long pad1; }
+    [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort vk, scan; public uint flags, time; public IntPtr extra; }
+
+    public static bool IsDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+    /// True if exactly the modifiers in mods (ctrl 0x2, alt 0x1, shift 0x4, win 0x8) are held.
+    public static bool ModsMatch(uint mods)
+    {
+        bool ctrl = IsDown(0x11), alt = IsDown(0x12), shift = IsDown(0x10), win = IsDown(0x5B) || IsDown(0x5C);
+        return ctrl == ((mods & 0x2) != 0) && alt == ((mods & 0x1) != 0) && shift == ((mods & 0x4) != 0) && win == ((mods & 0x8) != 0);
+    }
+
+    /// Waits (up to 2 s) until Ctrl/Alt/Shift/Win are released, so the target sees the plain key, then taps it.
+    public static bool Tap(string spec)
+    {
+        uint mods, vk; HotkeyWindow.Parse(spec, out mods, out vk);
+        if (vk == 0) return false;
+        var until = DateTime.Now.AddSeconds(2);
+        while (DateTime.Now < until && new[] { 0x10, 0x11, 0x12, 0x5B, 0x5C }.Any(k => (GetAsyncKeyState(k) & 0x8000) != 0)) Thread.Sleep(20);
+        var list = new List<INPUT>();
+        Action<ushort, bool> key = (v, up) => list.Add(new INPUT { type = 1, ki = new KEYBDINPUT { vk = v, flags = up ? 2u : 0u } });
+        // modifiers that are part of the target shortcut itself (e.g. "ctrl+f8")
+        var modKeys = new List<ushort>();
+        if ((mods & 0x2) != 0) modKeys.Add(0x11); if ((mods & 0x1) != 0) modKeys.Add(0x12);
+        if ((mods & 0x4) != 0) modKeys.Add(0x10); if ((mods & 0x8) != 0) modKeys.Add(0x5B);
+        foreach (var m in modKeys) key(m, false);
+        key((ushort)vk, false); key((ushort)vk, true);
+        for (int i = modKeys.Count - 1; i >= 0; i--) key(modKeys[i], true);
+        var arr = list.ToArray();
+        return SendInput((uint)arr.Length, arr, Marshal.SizeOf(typeof(INPUT))) == arr.Length;
+    }
 }
 
 // ---------------------------------------------------------------- scheduled tasks
@@ -1512,6 +1627,64 @@ static class ExitLagLogin
     [DllImport("winsqlite3.dll")] static extern int sqlite3_close(IntPtr db);
 
     static byte[] Utf8(string s) { return Encoding.UTF8.GetBytes(s + "\0"); }
+
+    /// ExitLag's "restart all connections" shortcut (table tunnel_kick_integer: is_enabled, key_code, modifiers;
+    /// Qt key codes) as a spec like "f8" or "ctrl+f8", or null if it isn't set/enabled.
+    public static string ReadRestartKey(string dbPath)
+    {
+        var v = QueryInts(dbPath, "select name, value from tunnel_kick_integer");
+        if (v == null) return null;
+        long enabled, key, mods;
+        if (!v.TryGetValue("is_enabled", out enabled) || enabled == 0 || !v.TryGetValue("key_code", out key)) return null;
+        v.TryGetValue("modifiers", out mods);
+        string name;
+        if (key >= 0x01000030 && key <= 0x01000047) name = "f" + (key - 0x01000030 + 1);          // F1..F24
+        else if ((key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9')) name = ((char)key).ToString().ToLowerInvariant();
+        else
+        {
+            var special = new Dictionary<long, string> { { 0x01000008, "pause" }, { 0x01000006, "insert" }, { 0x01000007, "delete" },
+                { 0x01000010, "home" }, { 0x01000011, "end" }, { 0x01000016, "pageup" }, { 0x01000017, "pagedown" }, { 0x01000026, "scroll" } };
+            if (!special.TryGetValue(key, out name)) return null;
+        }
+        string prefix = ((mods & 0x04000000) != 0 ? "ctrl+" : "") + ((mods & 0x08000000) != 0 ? "alt+" : "") + ((mods & 0x02000000) != 0 ? "shift+" : "");
+        return prefix + name;
+    }
+
+    // Copies the live database (ExitLag keeps it open) and runs a 2-column (name, integer) query.
+    static Dictionary<string, long> QueryInts(string dbPath, string sql)
+    {
+        if (!File.Exists(dbPath)) return null;
+        string tmp = Path.Combine(Path.GetTempPath(), "ga_exitlag_keys.db");
+        try
+        {
+            using (var src = new FileStream(dbPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var dst = File.Create(tmp)) src.CopyTo(dst);
+            if (File.Exists(dbPath + "-wal"))
+                using (var src = new FileStream(dbPath + "-wal", FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var dst = File.Create(tmp + "-wal")) src.CopyTo(dst);
+            IntPtr db;
+            if (sqlite3_open_v2(Utf8(tmp), out db, 0x2, IntPtr.Zero) != 0) { sqlite3_close(db); return null; }
+            try
+            {
+                IntPtr st;
+                if (sqlite3_prepare_v2(db, Utf8(sql), -1, out st, IntPtr.Zero) != 0) return null;
+                var result = new Dictionary<string, long>();
+                try
+                {
+                    while (sqlite3_step(st) == 100)
+                        result[Marshal.PtrToStringAnsi(sqlite3_column_text(st, 0)) ?? ""] = sqlite3_column_int64(st, 1);
+                }
+                finally { sqlite3_finalize(st); }
+                return result;
+            }
+            finally { sqlite3_close(db); }
+        }
+        catch { return null; }
+        finally { try { File.Delete(tmp); File.Delete(tmp + "-wal"); File.Delete(tmp + "-shm"); } catch { } }
+    }
+
+    [DllImport("winsqlite3.dll")] static extern IntPtr sqlite3_column_text(IntPtr stmt, int col);
+    [DllImport("winsqlite3.dll")] static extern long sqlite3_column_int64(IntPtr stmt, int col);
 
     public static bool? HasSavedLogin(string dbPath)
     {

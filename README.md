@@ -29,6 +29,7 @@ It never takes focus or draws over a fullscreen game. Everything is one ~50 KB e
 | **Clip ding** | It watches OBS's recording folder. A new `Replay…` file means OBS started saving: **ding**. If the file never finishes or ends up empty: low tone. |
 | **Mic watchdog** | Fixes a known OBS quirk: the mic is selected but OBS receives nothing until you switch the device to *Default* and back. The app compares Windows' mic level with OBS's mic meter. If Windows hears the mic but OBS reads exactly zero for ~4 s, it does that Default-and-back switch for you, and warns if that doesn't help. A deliberately muted mic (in OBS, in Windows, or on the mic itself) reads zero in Windows too, so it never warns. |
 | **ExitLag** | Checks that ExitLag is running and has a saved login: it looks for a token entry in ExitLag's local database and never reads its value. If you're signed out, you get a warning tone. |
+| **ExitLag route restart** | ExitLag has a built-in *"Shortcut to restart all connections"* (Settings → General, internally "Tunnel Kick"). It closes the game's connections so they reconnect over fresh routes. Set it to e.g. **F8** and press it in game. The app reads that key from ExitLag's settings and plays a chime when you press it; the tray menu item presses it for you from the desktop. The app never presses it during play, because Windows blocks a program from pressing keys into an admin-level game. |
 
 ### Tray icon
 
@@ -46,6 +47,7 @@ Right-click for status (game, mouse, battery, ExitLag, OBS scene, mic) and toggl
 | Two even beeps | Mouse battery low |
 | Three falling notes | ExitLag not signed in / not running |
 | Two falling notes | OBS isn't hearing your mic (even after the automatic reset) |
+| Two quick alternating notes, twice | ExitLag restart key pressed: routes restarting |
 
 ### Popups
 
@@ -136,6 +138,8 @@ The starting point: *"Detect when a game is open and set my Pulsar mouse to 4K, 
 - the clip-saved ding
 - OBS scene switching over obs-websocket v5
 - the mic watchdog. A side-by-side level measurement showed OBS's meter reports the input **before** filters, so even a noise-gated mic shows its noise floor. That makes "OBS reads exactly zero while Windows hears the mic" a reliable sign it's stuck, without needing you to talk.
+
+**The ExitLag shortcut and admin rights.** ExitLag has no command line or API for reconnecting, but a scan of its program text turned up a built-in "restart all connections" shortcut. The first plan was for the app to press it, which failed: VALORANT runs as admin, and Windows blocks a normal-level program from pressing keys into an admin window, or even seeing keypresses while one is in front. A side-by-side test showed key polling and raw input both saw F8 on the desktop and nothing in game. So the user presses the key themselves, and the tray app runs as admin (like OBS) so it can hear the key and play a confirmation chime.
 
 **Performance was measured at each step.** One regression was caught this way: listing processes 20 times a second cost 7 % of a core, and caching it brought that down to 0.7 %.
 

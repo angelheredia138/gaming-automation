@@ -182,7 +182,7 @@ class Config
     public string Hotkey = "ctrl+alt+p";
     public bool AutoPolling = true;
     public int GameRate = Pulsar.R4000, IdleRate = Pulsar.R1000;
-    public int StartupDelay = 15, PollSeconds = 5, BatteryWarn = 20, GameSettleSeconds = 20, AltTabAfterSeconds = 60;
+    public int StartupDelay = 15, PollSeconds = 5, BatteryWarn = 20, GameSettleSeconds = 20, GameReadySeconds = 10, GameReadyMaxSeconds = 120;
     public double ChimeVolume = 0.25, ClipVolume = 0.35;
     public bool ClipSound = true, SceneSwitching = true, SceneSound = true, MicCheck = true;
     public string MicInput = "Mic/Aux";
@@ -214,7 +214,8 @@ class Config
                 case "idlerate": c.IdleRate = Pulsar.CodeFor(v, c.IdleRate); break;
                 case "startupdelayseconds": int.TryParse(v, out c.StartupDelay); break;
                 case "gamesettleseconds": int.TryParse(v, out c.GameSettleSeconds); break;
-                case "alttabafterseconds": int.TryParse(v, out c.AltTabAfterSeconds); break;
+                case "gamereadyseconds": int.TryParse(v, out c.GameReadySeconds); break;
+                case "gamereadymaxseconds": int.TryParse(v, out c.GameReadyMaxSeconds); break;
                 case "pollseconds": int.TryParse(v, out c.PollSeconds); if (c.PollSeconds < 1) c.PollSeconds = 1; break;
                 case "batterywarnpercent": int.TryParse(v, out c.BatteryWarn); break;
                 case "chimevolume": double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out c.ChimeVolume); break;
@@ -289,6 +290,7 @@ class TrayApp : ApplicationContext
     long gameSinceTicks;                  // when the current game was detected
     volatile bool gamePollingPending;     // 4K switch waiting for the game to settle
     volatile bool firstScanDone;          // the watcher has checked for running games at least once
+    volatile bool gameReady;              // the current game has finished starting up (see UpdateGameReady)
     double GameSeconds() { return gameName == null ? 0 : (DateTime.Now - new DateTime(Interlocked.Read(ref gameSinceTicks))).TotalSeconds; }
     volatile int exitLagState = 0;        // 0 unknown, 1 signed in, 2 not signed in, 3 not running
     Icon currentIcon;
@@ -592,6 +594,7 @@ class TrayApp : ApplicationContext
                 {
                     Log.Write("game detected: " + game + " (mouse change in " + cfg.GameSettleSeconds + " s, once it has settled)");
                     gameSinceTicks = DateTime.Now.Ticks;
+                    gameReady = false;
                     gameName = game; Redraw();
                     StartObs();
                     StartExitLag();
@@ -601,7 +604,7 @@ class TrayApp : ApplicationContext
                 else if (game == null && last != null)
                 {
                     Log.Write("game closed: " + last);
-                    gameName = null; gamePollingPending = false; Redraw();
+                    gameName = null; gamePollingPending = false; gameReady = false; Redraw();
                     if (cfg.AutoPolling) Enqueue(delegate { Auto(cfg.IdleRate); });
                 }
                 // Leave the mouse alone while a game (and its anti-cheat) starts up; switch once it has settled.
@@ -647,11 +650,13 @@ class TrayApp : ApplicationContext
             Thread.Sleep(500);
             try
             {
-                if (!cfg.SceneSwitching) { applied = null; continue; }
                 if (!firstScanDone) continue;   // don't pick a scene before we know whether a game is running
+                bool inFront = gameName != null && Games.GameInFront(cfg);
+                UpdateGameReady(inFront);
+                if (!cfg.SceneSwitching) { applied = null; continue; }
                 // Game scene as soon as a game is detected (screen capture off before the game sets up its display),
-                // and for its first AltTabAfterSeconds. After that: game scene only while the game window is in front.
-                string w = gameName != null && (GameSeconds() < cfg.AltTabAfterSeconds || Games.GameInFront(cfg)) ? "game" : "desktop";
+                // and until the game is ready. After that: game scene only while the game window is in front.
+                string w = gameName != null && (!gameReady || inFront) ? "game" : "desktop";
                 if (w != want) { want = w; wantSince = DateTime.Now; }
                 // Going to the game scene happens immediately; going back to the desktop needs 1.5 s (no flicker on alt-tab).
                 bool stable = want == "game" || (DateTime.Now - wantSince).TotalSeconds >= 1.5;
@@ -685,6 +690,22 @@ class TrayApp : ApplicationContext
 
     void SetObsStatus(string s) { if (s != obsStatus) { obsStatus = s; Redraw(); } }
 
+    // A game is "ready" once its window has been in front for GameReadySeconds without a break (it has finished
+    // starting up and set up its display), or as a backstop GameReadyMaxSeconds after it was detected.
+    DateTime? inFrontSince;
+    void UpdateGameReady(bool inFront)
+    {
+        if (gameName == null || gameReady) { inFrontSince = null; return; }
+        if (inFront) { if (inFrontSince == null) inFrontSince = DateTime.Now; } else inFrontSince = null;
+        bool byFront = inFrontSince != null && (DateTime.Now - inFrontSince.Value).TotalSeconds >= cfg.GameReadySeconds;
+        bool byTime = GameSeconds() >= cfg.GameReadyMaxSeconds;
+        if (byFront || byTime)
+        {
+            gameReady = true; inFrontSince = null;
+            Log.Write("game ready (" + (byFront ? "in front " + cfg.GameReadySeconds + " s" : "running " + cfg.GameReadyMaxSeconds + " s") + "): alt-tab switching + mic check on");
+        }
+    }
+
     // ---- mic watchdog: Windows hears the mic (even room noise) but OBS's mic meter is at absolute zero -> OBS's mic is stuck.
     // Fix = what you do by hand: switch the device to Default and back. If it's still stuck, warn.
     // Muted in OBS, muted in Windows or a hardware mute all mean Windows hears nothing, so there's never a warning.
@@ -707,8 +728,8 @@ class TrayApp : ApplicationContext
         {
             try
             {
-                // Also paused for the first minute of a game, so nothing extra is touching audio devices while it starts up.
-                if (!cfg.MicCheck || !ObsRunning() || (gameName != null && GameSeconds() < cfg.AltTabAfterSeconds))
+                // Also paused until a game is ready, so nothing extra is touching audio devices while it starts up.
+                if (!cfg.MicCheck || !ObsRunning() || (gameName != null && !gameReady))
                 {
                     if (win != null) { win.Dispose(); win = null; winDevice = null; }
                     if (meters.Connected) meters.Dispose();

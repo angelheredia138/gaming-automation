@@ -111,6 +111,7 @@ OBS encoder settings used: NVENC H.264, CQP 19, **preset P4**, **multipass off**
 - **No tray icon after login:** check Task Scheduler → `GamingAutomation - Tray` → History. (A plain *Run* registry entry was tried first and Windows silently skipped it, hence the scheduled task.)
 - **Scene switching / mic check say "not connected":** OBS → Tools → WebSocket Server Settings → *Enable WebSocket server* must be on.
 - **Polling changes don't confirm:** the mouse is probably asleep. Move it and try again.
+- **OBS says "Missing Encoders: obs_nvenc_h264_tex":** OBS tests NVENC at startup with a helper program on a short timer. Right after login, with everything else starting, that test can time out, and OBS then disables NVENC for the whole session, so the replay buffer can't record. The app reads OBS's log after starting it and automatically restarts OBS (up to 3 tries) if NVENC failed. Tray → **Restart OBS** does the same by hand.
 - **Anything else:** tray → *Open log*.
 
 ---

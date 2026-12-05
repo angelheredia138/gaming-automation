@@ -354,6 +354,7 @@ class TrayApp : ApplicationContext
         m.Items.Add(miMicCheck);
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add("Start OBS", null, delegate { ThreadPool.QueueUserWorkItem(_ => StartObs()); });
+        m.Items.Add("Restart OBS", null, delegate { RestartObs("from the tray menu"); });
         m.Items.Add("Check ExitLag login now", null, delegate { ThreadPool.QueueUserWorkItem(_ => CheckExitLag(true)); });
         miExitLagRestart = new ToolStripMenuItem("Restart ExitLag routes", null, delegate { RestartExitLagRoutes(); });
         m.Items.Add(miExitLagRestart);
@@ -594,7 +595,12 @@ class TrayApp : ApplicationContext
         {
             try
             {
-                if (!obsStarted && DateTime.Now >= obsStartAt) { obsStarted = true; StartObs(); CheckExitLag(false); }
+                if (!obsStarted && DateTime.Now >= obsStartAt)
+                {
+                    obsStarted = true;
+                    if (Running(cfg.ObsProcess)) CheckRunningObsEncoder(); else StartObs();
+                    CheckExitLag(false);
+                }
                 string game = Games.FindRunning(cfg);
                 if (game != null && last == null)
                 {
@@ -730,6 +736,7 @@ class TrayApp : ApplicationContext
         string device = null; bool muted = false; const double signalAt = 0.0003;   // -70 dB: any live mic is above this
         DateTime nextInfo = DateTime.MinValue, lastFix = DateTime.MinValue, lastAlert = DateTime.MinValue, nextConnect = DateTime.MinValue;
         int fixesSinceHealthy = 0;
+        DateTime judgeAfter = DateTime.MinValue;
         while (true)
         {
             try
@@ -748,6 +755,7 @@ class TrayApp : ApplicationContext
                     string err;
                     if (!meters.Connect(out err, 1 << 16 /*InputVolumeMeters*/)) { nextConnect = DateTime.Now.AddSeconds(10); continue; }
                     nextInfo = DateTime.MinValue; samples.Clear();
+                    judgeAfter = DateTime.Now.AddSeconds(30);   // OBS's audio reads silent while it starts up: don't judge yet
                 }
                 if (DateTime.Now > nextInfo)
                 {
@@ -775,6 +783,7 @@ class TrayApp : ApplicationContext
                 samples.Enqueue(new KeyValuePair<float, float>(win.Peak(), obsPeak));
                 while (samples.Count > 80) samples.Dequeue();   // last ~4 s
                 if (samples.Count < 80 || muted) { if (muted) SetMicStatus("muted in OBS"); continue; }
+                if (DateTime.Now < judgeAfter) continue;
 
                 int live = samples.Count(x => x.Key >= signalAt);   // Windows hears the mic (even just room noise)
                 bool obsHeard = samples.Any(x => x.Value > 0f);       // OBS got anything at all
@@ -891,8 +900,95 @@ class TrayApp : ApplicationContext
     void StartObs()
     {
         if (Running(cfg.ObsProcess)) return;
-        Log.Write("starting OBS (replay buffer, tray)");
-        if (!Tasks.Run(cfg.ObsTask)) Log.Write("could not start OBS task '" + cfg.ObsTask + "'");
+        if (Interlocked.CompareExchange(ref obsStarting, 1, 0) != 0) return;   // a start (with its checks) is already underway
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try { StartObsChecked(); }
+            catch (Exception ex) { Log.Write("OBS start: " + ex.Message); }
+            finally { Interlocked.Exchange(ref obsStarting, 0); }
+        });
+    }
+    int obsStarting;
+
+    // Closes OBS and starts it again with the NVENC check (tray menu, or a running OBS found in the failed state).
+    void RestartObs(string why)
+    {
+        if (Interlocked.CompareExchange(ref obsStarting, 1, 0) != 0) return;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                Log.Write("OBS: restarting (" + why + ")");
+                foreach (var p in Process.GetProcessesByName(cfg.ObsProcess)) { try { p.Kill(); p.WaitForExit(10000); } catch { } finally { p.Dispose(); } }
+                Thread.Sleep(3000);
+                StartObsChecked();
+            }
+            catch (Exception ex) { Log.Write("OBS restart: " + ex.Message); }
+            finally { Interlocked.Exchange(ref obsStarting, 0); }
+        });
+    }
+
+    // If OBS is already running (e.g. the app was restarted), check that this OBS session loaded NVENC.
+    void CheckRunningObsEncoder()
+    {
+        if (!Running(cfg.ObsProcess)) return;
+        try
+        {
+            var log = new DirectoryInfo(Environment.ExpandEnvironmentVariables(@"%APPDATA%\obs-studio\logs")).GetFiles("*.txt").OrderByDescending(f => f.CreationTime).FirstOrDefault();
+            if (log == null) return;
+            string text;
+            using (var fs = new FileStream(log.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var r = new StreamReader(fs)) text = r.ReadToEnd();
+            if (!text.Contains("[obs-nvenc] NVENC version") && (text.Contains("Failed to initialize module 'obs-nvenc.dll'") || text.Contains("NVENC not supported")))
+                RestartObs("the running OBS failed to load the NVIDIA encoder");
+        }
+        catch { }
+    }
+
+    // OBS tests NVENC at startup with a helper program on a short timer. Right after login, with everything else
+    // starting too, that test sometimes times out: OBS then disables NVENC for the whole session ("Missing
+    // Encoders" dialog) and the replay buffer can't run. So after starting OBS, read its log: if NVENC failed,
+    // close OBS and start it again (a little later each time).
+    void StartObsChecked()
+    {
+        for (int attempt = 1; attempt <= 3; attempt++)
+        {
+            DateTime started = DateTime.Now;
+            Log.Write("starting OBS (replay buffer, tray)" + (attempt > 1 ? " - attempt " + attempt : ""));
+            if (!Tasks.Run(cfg.ObsTask)) { Log.Write("could not start OBS task '" + cfg.ObsTask + "'"); return; }
+            string result = WaitForNvencResult(started, 60);
+            if (result == "ok") { Log.Write("OBS: NVIDIA encoder loaded" + (attempt > 1 ? " on attempt " + attempt : "")); return; }
+            if (result == "unknown") { Log.Write("OBS: couldn't tell whether NVENC loaded (no log line within 60 s)"); return; }
+            Log.Write("OBS: NVIDIA encoder failed to load (startup test timed out) - restarting OBS");
+            foreach (var p in Process.GetProcessesByName(cfg.ObsProcess)) { try { p.Kill(); p.WaitForExit(10000); } catch { } finally { p.Dispose(); } }
+            Thread.Sleep(10000 * attempt);   // let the system settle a bit more each time
+        }
+        Log.Write("OBS: NVENC still failing after 3 starts - replay buffer is NOT recording");
+        Sound.ExitLagProblem();
+        NotifyImportant("nvenc", "OBS can't use the NVIDIA encoder", "Clips are NOT being saved. Restart OBS (or the PC); if it keeps happening, reinstall the NVIDIA driver.", Bad, null);
+    }
+
+    // Looks for OBS's log file from this start and returns "ok", "failed" or "unknown".
+    static string WaitForNvencResult(DateTime started, int seconds)
+    {
+        string dir = Environment.ExpandEnvironmentVariables(@"%APPDATA%\obs-studio\logs");
+        var until = DateTime.Now.AddSeconds(seconds);
+        while (DateTime.Now < until)
+        {
+            Thread.Sleep(2000);
+            try
+            {
+                var log = new DirectoryInfo(dir).GetFiles("*.txt").Where(f => f.CreationTime >= started.AddSeconds(-5)).OrderByDescending(f => f.CreationTime).FirstOrDefault();
+                if (log == null) continue;
+                string text;
+                using (var fs = new FileStream(log.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var r = new StreamReader(fs)) text = r.ReadToEnd();
+                if (text.Contains("[obs-nvenc] NVENC version")) return "ok";
+                if (text.Contains("Failed to initialize module 'obs-nvenc.dll'") || text.Contains("NVENC not supported")) return "failed";
+            }
+            catch { }
+        }
+        return "unknown";
     }
 
     void StartExitLag()

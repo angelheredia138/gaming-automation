@@ -187,6 +187,7 @@ class Config
     public bool ClipSound = true, SceneSwitching = true, SceneSound = true, MicCheck = true;
     public string MicInput = "Mic/Aux";
     public string GameScene = "Scene", DesktopScene = "Desktop", DesktopAudio = "Desktop Audio";
+    public string GameCapture = "Game Capture";   // OBS game capture source pointed at the game window in front ("" = leave it alone)
     public string ClipFolder = "", ClipPrefix = "Replay";
     public string ObsTask = "GamingAutomation - OBS", ObsProcess = "obs64";
     public string ExitLagTask = "", ExitLagProcess = "ExitLag";
@@ -228,6 +229,7 @@ class Config
                 case "gamescene": c.GameScene = v; break;
                 case "desktopscene": c.DesktopScene = v; break;
                 case "desktopaudio": c.DesktopAudio = v; break;
+                case "gamecapture": c.GameCapture = v; break;
                 case "clipvolume": double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out c.ClipVolume); break;
                 case "clipfolder": c.ClipFolder = v; break;
                 case "clipprefix": c.ClipPrefix = v; break;
@@ -663,7 +665,8 @@ class TrayApp : ApplicationContext
             try
             {
                 if (!firstScanDone) continue;   // don't pick a scene before we know whether a game is running
-                bool inFront = gameName != null && Games.GameInFront(cfg);
+                IntPtr front = IntPtr.Zero;
+                bool inFront = gameName != null && Games.GameInFront(cfg, out front);
                 UpdateGameReady(inFront);
                 if (!cfg.SceneSwitching) { applied = null; continue; }
                 // Game scene as soon as a game is detected (screen capture off before the game sets up its display),
@@ -681,10 +684,13 @@ class TrayApp : ApplicationContext
                     string err;
                     if (!obs.Connect(out err)) { SetObsStatus("not connected (" + err + ")"); nextConnect = DateTime.Now.AddSeconds(10); continue; }
                     Log.Write("OBS: connected");
+                    capturedWindow = IntPtr.Zero;
                     EnsureDesktopScene();
                     nextPing = DateTime.Now.AddSeconds(10);
                 }
                 if (DateTime.Now > nextPing) { obs.Request("GetVersion"); nextPing = DateTime.Now.AddSeconds(10); }   // notices OBS closing
+                if (gameName == null) capturedWindow = IntPtr.Zero;
+                else if (inFront && front != capturedWindow) { capturedWindow = front; PointGameCaptureAt(front); }
                 if (stable && want != applied)
                 {
                     ApplyScene(want);
@@ -698,6 +704,29 @@ class TrayApp : ApplicationContext
             }
             catch (Exception ex) { Log.Write("OBS: " + ex.Message); obs.Dispose(); applied = null; nextConnect = DateTime.Now.AddSeconds(5); SetObsStatus("not connected"); }
         }
+    }
+
+    // OBS's "Capture any fullscreen application" mode only hooks games OBS itself sees as fullscreen, which misses
+    // borderless-fullscreen games (Deadlock) on launch and after alt-tab. Once a game's window is in front we know
+    // exactly which window it is, so the game capture is switched to "capture specific window" for that game's exe
+    // (works for borderless and exclusive fullscreen alike). Left alone if it already targets that exe.
+    IntPtr capturedWindow;
+    void PointGameCaptureAt(IntPtr window)
+    {
+        if (string.IsNullOrEmpty(cfg.GameCapture)) return;
+        string exe, spec = Games.ObsWindowSpec(window, out exe);
+        if (spec == null) return;
+        try
+        {
+            var cur = (Dictionary<string, object>)obs.Request("GetInputSettings", new Dictionary<string, object> { { "inputName", cfg.GameCapture } })["inputSettings"];
+            object mode, win;
+            if (cur.TryGetValue("capture_mode", out mode) && (mode as string) == "window" && cur.TryGetValue("window", out win)
+                && ((win as string) ?? "").EndsWith(":" + spec.Substring(spec.LastIndexOf(':') + 1), StringComparison.OrdinalIgnoreCase)) return;
+            obs.Request("SetInputSettings", new Dictionary<string, object> { { "inputName", cfg.GameCapture }, { "inputSettings",
+                new Dictionary<string, object> { { "capture_mode", "window" }, { "window", spec }, { "priority", 2 } } } });   // 2 = match by exe
+            Log.Write("OBS: " + cfg.GameCapture + " now captures " + exe);
+        }
+        catch (Exception ex) { Log.Write("OBS: couldn't point '" + cfg.GameCapture + "' at " + exe + " (" + ex.Message + ")"); }
     }
 
     void SetObsStatus(string s) { if (s != obsStatus) { obsStatus = s; Redraw(); } }
@@ -1696,10 +1725,17 @@ static class Games
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+
     /// True if the window in front belongs to a game.
-    public static bool GameInFront(Config c)
+    public static bool GameInFront(Config c) { IntPtr h; return GameInFront(c, out h); }
+
+    /// True if the window in front belongs to a game; window = that window.
+    public static bool GameInFront(Config c, out IntPtr window)
     {
-        uint pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+        window = GetForegroundWindow();
+        uint pid; GetWindowThreadProcessId(window, out pid);
         if (pid == 0) return false;
         try
         {
@@ -1707,6 +1743,20 @@ static class Games
                 return IsGame(p.Id, p.ProcessName, c, new System.Text.RegularExpressions.Regex(c.IgnorePattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase));
         }
         catch { return false; }
+    }
+
+    /// The window in OBS's "title:class:exe" form (':' and '#' escaped the way OBS does), or null.
+    public static string ObsWindowSpec(IntPtr window, out string exe)
+    {
+        exe = null;
+        uint pid; GetWindowThreadProcessId(window, out pid);
+        string path = pid == 0 ? null : PathOf((int)pid);
+        if (path == null) return null;
+        exe = Path.GetFileName(path);
+        var title = new StringBuilder(512); GetWindowText(window, title, title.Capacity);
+        var cls = new StringBuilder(256); GetClassName(window, cls, cls.Capacity);
+        Func<string, string> enc = s => s.Replace("#", "#22").Replace(":", "#3A");
+        return enc(title.ToString()) + ":" + enc(cls.ToString()) + ":" + enc(exe);
     }
 }
 

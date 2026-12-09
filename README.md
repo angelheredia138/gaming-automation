@@ -80,6 +80,7 @@ To uninstall, delete the two scheduled tasks (`GamingAutomation - OBS`, `GamingA
 | `GamingAutomation.ini` | Settings, all commented |
 | `Install.ps1` | One-step setup for a new PC (build + tasks + OBS websocket) |
 | `build.cmd` | Quick rebuild after editing the code (stops the running app, compiles) |
+| `Benchmark.ps1` | A/B FPS test: frame times with the automation's parts on and off (see [Measuring FPS yourself](#measuring-fps-yourself)) |
 | `docs/PULSAR-PROTOCOL.md` | The reverse-engineered Pulsar mouse protocol |
 
 ## Command-line helpers
@@ -105,6 +106,31 @@ On an i5-13400F / RTX 4060:
 It has no measurable effect on game FPS. The desktop scene's display capture switches itself off while the game scene is live.
 
 OBS encoder settings used: NVENC H.264, CQP 19, **preset P4**, **multipass off**, tune HQ, 2 B-frames. Going from P5 + two-pass to that cut the encoder chip's load from 43 % to 24 % with no visible quality loss.
+
+### Measuring FPS yourself
+
+`Benchmark.ps1` measures the FPS cost in your own games. It uses [Intel PresentMon](https://github.com/GameTechDev/PresentMon/releases) to log every frame (put `PresentMon-<version>-x64.exe` in `tools\` as `PresentMon.exe`; `tools\` isn't in git). It switches the automation's parts on and off while you stay in the game:
+
+| Condition | Tray app | OBS | Polling | Compared with `full`, it shows... |
+|---|---|---|---|---|
+| `full` | on | on | 4000 | (how you normally play) |
+| `1k` | on | on | 1000 | the cost of 4000 Hz polling |
+| `no-obs` | on | off | 4000 | the cost of OBS's replay buffer |
+| `no-tray` | off | on | 4000 | the cost of the tray app itself (not in the default set) |
+| `off` | off | off | 1000 | the total cost |
+
+1. Start the game and get to a repeatable spot (practice range, a replay, an in-game benchmark).
+2. Alt-tab out and run `powershell -ExecutionPolicy Bypass -File .\Benchmark.ps1`. Approve the admin prompt: PresentMon needs admin to see the hotkey in an admin-level game, and closing OBS and the tray app needs it too.
+3. Go back into the game. A voice says what's next ("Run 3 of 8: OBS off. Press F10"). Press **F10**, play the same way for 60 s, and a falling beep means the run is done.
+
+The default is 8 runs (no-obs, full, 1k, off, then the same in reverse, so warm-up and heat even out), about 15 minutes in all. At the end, or on Ctrl+C, everything is switched back on. OBS is closed in a way the crash watchdog doesn't restart. The results table marks any difference smaller than the run-to-run spread as `(noise)`.
+
+```powershell
+.\Benchmark.ps1 -Conditions full,off -Rounds 3 -Seconds 90   # custom set
+.\Benchmark.ps1 -Label test                                  # one capture of the current state, nothing switched
+.\Benchmark.ps1 -Report                                      # results of the latest session again (-Session <folder> for older ones)
+```
+Results (frame-time CSVs and the state of each run) go to `bench\<date>_<game>\`.
 
 ## Troubleshooting
 

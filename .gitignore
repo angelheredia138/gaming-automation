@@ -5,3 +5,6 @@
 # backups
 *.bak
 *.before-*
+# FPS benchmark tool and results
+tools/
+bench/

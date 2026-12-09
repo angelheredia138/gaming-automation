@@ -51,8 +51,9 @@ Address `0x0000`, 2 bytes: `[rate, 0x55 - rate]`.
 | rate byte | Polling rate |
 |---|---|
 | `0x01` | 1000 Hz ✔ verified |
+| `0x10` | 2000 Hz ✔ verified (written, read back, and shown as 2000 Hz in the Pulsar app) |
 | `0x20` | 4000 Hz ✔ verified |
-| `0x02`, `0x04`, `0x08`, `0x10`, `0x40` | probably 500 / 250 / 125 / 2000 / 8000 Hz (pattern guess, not verified) |
+| `0x02`, `0x04`, `0x08`, `0x40` | probably 500 / 250 / 125 / 8000 Hz (pattern guess, not verified) |
 
 Captured writes:
 

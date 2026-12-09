@@ -1,10 +1,10 @@
 ﻿// GamingAutomation.exe - tray app that:
 //   * starts OBS (replay buffer, tray) and makes sure ExitLag is running
-//   * watches for games; sets the Pulsar mouse to 4000 Hz while gaming and 1000 Hz after (optional)
-//   * global hotkey toggles 1000 <-> 4000 Hz
+//   * watches for games; sets the Pulsar mouse to 4000 Hz (or 2000, tray menu) while gaming and 1000 Hz after (optional)
+//   * global hotkey toggles 1000 Hz <-> the game rate
 //   * warns when ExitLag has no saved login
 // Settings: GamingAutomation.ini next to the exe. Log: GamingAutomation.log.
-// CLI:    GamingAutomation.exe polling get|1000|4000|toggle
+// CLI:    GamingAutomation.exe polling get|1000|2000|4000|toggle
 // Build:  build.cmd   (C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe, no other dependencies)
 using System;
 using System.Collections.Concurrent;
@@ -33,7 +33,8 @@ static class Program
             string m = args.Length > 1 ? args[1].ToLowerInvariant() : "get";
             if (m == "get") { int cur = Pulsar.Get(2); Log.Write("polling (cli): " + Pulsar.Describe(cur)); return cur < 0 ? 4 : 0; }
             if (m == "battery") { var b = Pulsar.Battery(); Log.Write("battery (cli): " + (b == null ? "no answer" : b[0] + "% charging=" + b[1] + " " + b[2] + "mV")); return b == null ? 4 : 0; }
-            int after = m.StartsWith("4") ? Pulsar.Set(Pulsar.R4000) : m.StartsWith("1") ? Pulsar.Set(Pulsar.R1000) : Pulsar.Toggle();
+            int code = Pulsar.CodeFor(m, -1);
+            int after = code > 0 ? Pulsar.Set(code) : Pulsar.Toggle(Config.Load().GameRate);
             Log.Write("polling (cli " + m + "): " + (after == Pulsar.ASLEEP ? "mouse asleep, nothing sent" : Pulsar.Describe(after)));
             return after >= 0 ? 0 : 7;
         }
@@ -198,6 +199,34 @@ class Config
 
     public static string PathOf() { return Path.Combine(Program.Dir, "GamingAutomation.ini"); }
 
+    public static void Save(string key, bool value) { Save(key, value ? "true" : "false"); }
+
+    // Writes key=value into the settings file: replaces the existing (uncommented) line, or appends one.
+    // Comments, order and line endings are kept.
+    public static void Save(string key, string value)
+    {
+        try
+        {
+            string text = File.Exists(PathOf()) ? File.ReadAllText(PathOf()) : "";
+            string nl = text.Contains("\r\n") ? "\r\n" : "\n";
+            var lines = text.Replace("\r\n", "\n").Split('\n').ToList();
+            int i = lines.FindIndex(l =>
+            {
+                string t = l.Trim(); int eq = t.IndexOf('=');
+                return eq > 0 && !t.StartsWith(";") && !t.StartsWith("#") && string.Equals(t.Substring(0, eq).Trim(), key, StringComparison.OrdinalIgnoreCase);
+            });
+            if (i >= 0) lines[i] = key + "=" + value;
+            else
+            {
+                if (lines.Count > 0 && lines[lines.Count - 1] == "") lines.Insert(lines.Count - 1, key + "=" + value);
+                else lines.Add(key + "=" + value);
+            }
+            File.WriteAllText(PathOf(), string.Join(nl, lines));
+            Log.Write("settings: saved " + key + "=" + value);
+        }
+        catch (Exception ex) { Log.Write("settings: couldn't save " + key + " (" + ex.Message + ")"); }
+    }
+
     public static Config Load()
     {
         var c = new Config();
@@ -279,7 +308,7 @@ class TrayApp : ApplicationContext
     readonly SynchronizationContext ui;
     readonly HotkeyWindow hotkeyWin;
     readonly BlockingCollection<Action> deviceQueue = new BlockingCollection<Action>();
-    ToolStripMenuItem miGame, miMouse, miBattery, miExitLag, miObs, miMic, miAuto, miHotkey, miExitLagRestart;
+    ToolStripMenuItem miGame, miMouse, miBattery, miExitLag, miObs, miMic, miAuto, miGameRate, miHotkey, miExitLagRestart;
     ClipWatcher clips;
 
     // state (written by worker threads, read by UI)
@@ -292,7 +321,7 @@ class TrayApp : ApplicationContext
     int warnedLevel = 101;                // lowest battery level we've already warned about
     volatile string gameName = null;      // null = no game
     long gameSinceTicks;                  // when the current game was detected
-    volatile bool gamePollingPending;     // 4K switch waiting for the game to settle
+    volatile bool gamePollingPending;     // game-rate switch waiting for the game to settle
     volatile bool firstScanDone;          // the watcher has checked for running games at least once
     volatile bool gameReady;              // the current game has finished starting up (see UpdateGameReady)
     double GameSeconds() { return gameName == null ? 0 : (DateTime.Now - new DateTime(Interlocked.Read(ref gameSinceTicks))).TotalSeconds; }
@@ -343,17 +372,27 @@ class TrayApp : ApplicationContext
         m.Items.Add(miGame); m.Items.Add(miMouse); m.Items.Add(miBattery); m.Items.Add(miExitLag); m.Items.Add(miObs); m.Items.Add(miMic);
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add("Set mouse to 4000 Hz", null, delegate { Manual(Pulsar.R4000); });
+        m.Items.Add("Set mouse to 2000 Hz", null, delegate { Manual(Pulsar.R2000); });
         m.Items.Add("Set mouse to 1000 Hz", null, delegate { Manual(Pulsar.R1000); });
         miHotkey = new ToolStripMenuItem("Toggle hotkey: " + cfg.Hotkey) { Enabled = false };
         m.Items.Add(miHotkey);
-        miAuto = new ToolStripMenuItem("Auto 4000 Hz while gaming") { Checked = cfg.AutoPolling, CheckOnClick = true };
-        miAuto.CheckedChanged += delegate { cfg.AutoPolling = miAuto.Checked; Log.Write("auto polling " + cfg.AutoPolling); };
+        // Check marks are saved to the settings file, so they survive a restart.
+        miAuto = new ToolStripMenuItem("Switch polling rate when a game starts") { Checked = cfg.AutoPolling, CheckOnClick = true };
+        miAuto.CheckedChanged += delegate { cfg.AutoPolling = miAuto.Checked; Log.Write("auto polling " + cfg.AutoPolling); Config.Save("AutoPolling", cfg.AutoPolling); };
         m.Items.Add(miAuto);
+        miGameRate = new ToolStripMenuItem(GameRateText());
+        foreach (int code in new[] { Pulsar.R2000, Pulsar.R4000 })
+        {
+            var item = new ToolStripMenuItem(Pulsar.Describe(code)) { Checked = cfg.GameRate == code, Tag = code };
+            item.Click += delegate { SetGameRate((int)item.Tag); };
+            miGameRate.DropDownItems.Add(item);
+        }
+        m.Items.Add(miGameRate);
         var miScenes = new ToolStripMenuItem("Auto switch OBS scenes (game / desktop)") { Checked = cfg.SceneSwitching, CheckOnClick = true };
-        miScenes.CheckedChanged += delegate { cfg.SceneSwitching = miScenes.Checked; Log.Write("scene switching " + cfg.SceneSwitching); };
+        miScenes.CheckedChanged += delegate { cfg.SceneSwitching = miScenes.Checked; Log.Write("scene switching " + cfg.SceneSwitching); Config.Save("SceneSwitching", cfg.SceneSwitching); };
         m.Items.Add(miScenes);
         var miMicCheck = new ToolStripMenuItem("Watch for OBS not hearing my mic") { Checked = cfg.MicCheck, CheckOnClick = true };
-        miMicCheck.CheckedChanged += delegate { cfg.MicCheck = miMicCheck.Checked; micBroken = false; Log.Write("mic check " + cfg.MicCheck); };
+        miMicCheck.CheckedChanged += delegate { cfg.MicCheck = miMicCheck.Checked; micBroken = false; Log.Write("mic check " + cfg.MicCheck); Config.Save("MicCheck", cfg.MicCheck); };
         m.Items.Add(miMicCheck);
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add("Start OBS", null, delegate { ThreadPool.QueueUserWorkItem(_ => StartObs()); });
@@ -437,7 +476,8 @@ class TrayApp : ApplicationContext
     {
         ui.Post(_ =>
         {
-            string rate = knownRate == Pulsar.R4000 ? "4K" : knownRate == Pulsar.R1000 ? "1K" : knownRate < 0 ? "?" : "~";
+            string rate = knownRate == Pulsar.R8000 ? "8K" : knownRate == Pulsar.R4000 ? "4K" : knownRate == Pulsar.R2000 ? "2K"
+                        : knownRate == Pulsar.R1000 ? "1K" : knownRate < 0 ? "?" : "~";
             bool gaming = gameName != null;
             var old = currentIcon;
             bool lowBatt = battery >= 0 && !charging && battery <= cfg.BatteryWarn;
@@ -534,6 +574,21 @@ class TrayApp : ApplicationContext
 
     // Hotkey / double-click / menu. Runs at most one at a time: presses while one is running are dropped.
     // If the mouse is asleep the action is cancelled (nothing is sent, nothing is retried later).
+    string GameRateText() { return "Game polling rate: " + Pulsar.Describe(cfg.GameRate); }
+
+    // Tray menu > Game polling rate. Saved to the settings file. If a game is already running with the automatic
+    // rate applied, the mouse switches right away; otherwise it's used at the next game start (and by the hotkey).
+    void SetGameRate(int code)
+    {
+        foreach (ToolStripMenuItem item in miGameRate.DropDownItems) item.Checked = (int)item.Tag == code;
+        if (cfg.GameRate == code) return;
+        cfg.GameRate = code;
+        miGameRate.Text = GameRateText();
+        Log.Write("game polling rate " + Pulsar.Describe(code));
+        Config.Save("GameRate", Pulsar.Describe(code).Replace(" Hz", ""));
+        if (cfg.AutoPolling && gameName != null && !gamePollingPending) Enqueue(delegate { Auto(cfg.GameRate); });
+    }
+
     void Manual(int target)   // target -1 = toggle
     {
         if (Interlocked.CompareExchange(ref manualBusy, 1, 0) != 0) return;
@@ -543,7 +598,7 @@ class TrayApp : ApplicationContext
             {
                 wantedRate = -1;   // a manual choice overrides any pending automatic change
                 int before = knownRate;
-                int after = target < 0 ? Pulsar.Toggle() : Pulsar.Set(target);
+                int after = target < 0 ? Pulsar.Toggle(cfg.GameRate) : Pulsar.Set(target);
                 if (after == Pulsar.ASLEEP)
                 {
                     Log.Write("manual polling change cancelled: mouse asleep");
@@ -555,7 +610,7 @@ class TrayApp : ApplicationContext
                 {
                     knownRate = after;
                     if (before != after) Log.Write("polling " + Pulsar.Describe(before) + " -> " + Pulsar.Describe(after) + " (manual)");
-                    if (after == Pulsar.R4000) Sound.Up(); else Sound.Down();
+                    if (after == cfg.IdleRate) Sound.Down(); else Sound.Up();
                 }
                 Redraw();
             }
@@ -1551,7 +1606,7 @@ static class Sound
 {
     public static double Volume = 0.25;   // 0 = silent, 1 = full
 
-    public static void Up()     { Play(new[] { 660.0, 880.0 }, 90); }     // switched to 4000 Hz
+    public static void Up()     { Play(new[] { 660.0, 880.0 }, 90); }     // switched to the game rate
     public static void Down()   { Play(new[] { 880.0, 660.0 }, 90); }     // switched to 1000 Hz
     public static void Nope()   { Play(new[] { 330.0 }, 160); }           // mouse asleep / failed
     public static void Alert()  { Play(new[] { 740.0, 740.0 }, 120); }    // low battery
@@ -1939,16 +1994,17 @@ static class ExitLagLogin
 // Captured from the official Pulsar (cMouse) app. 17-byte reports on the vendor HID collection (VID 3710, MI_01, COL05):
 //   [0]=0x08 report id, [1]=cmd, [2..4]=address, [5]=length, [6..15]=data, [16]=0x55 - sum(bytes 0..15)
 //   cmd 0x02 = "driver connected" flag (data 1/0), 0x03 = status, 0x07 = write, 0x08 = read
-//   address 0x0000 = polling rate: data [rate, 0x55 - rate]; 0x01 = 1000 Hz, 0x20 = 4000 Hz (the only two verified)
+//   address 0x0000 = polling rate: data [rate, 0x55 - rate]; 0x01 = 1000 Hz, 0x10 = 2000 Hz, 0x20 = 4000 Hz (the verified ones)
 static class Pulsar
 {
-    public const int R1000 = 0x01, R4000 = 0x20;
+    public const int R1000 = 0x01, R2000 = 0x10, R4000 = 0x20, R8000 = 0x40;
     static readonly object gate = new object();
 
     public static int CodeFor(string hz, int fallback)
     {
         hz = hz.ToLowerInvariant().Replace("hz", "").Trim();
         if (hz == "1000" || hz == "1k") return R1000;
+        if (hz == "2000" || hz == "2k") return R2000;
         if (hz == "4000" || hz == "4k") return R4000;
         return fallback;
     }
@@ -1972,14 +2028,14 @@ static class Pulsar
     /// ASLEEP if the mouse didn't answer (nothing written), or -1 if the write didn't verify.
     public static int Set(int target) { return Session(s => SetIn(s, target, -1)); }
 
-    /// Flips 1000 <-> 4000 based on a fresh read. Returns new rate, ASLEEP, or -1.
-    public static int Toggle() { return Session(s => SetIn(s, -1, -1)); }
+    /// Flips 1000 <-> `high` (the game rate) based on a fresh read. Returns new rate, ASLEEP, or -1.
+    public static int Toggle(int high) { return Session(s => SetIn(s, -1, high)); }
 
-    static int SetIn(Dev s, int target, int _)
+    static int SetIn(Dev s, int target, int high)
     {
         int cur = s.ReadRate(2);
         if (cur < 0) return ASLEEP;
-        if (target < 0) target = cur == R4000 ? R1000 : R4000;
+        if (target < 0) target = cur == high ? R1000 : high;
         if (cur == target) return cur;
         s.Send(Packet(0x07, 0x0000, new byte[] { (byte)target, (byte)(0x55 - target) }));
         Thread.Sleep(60);

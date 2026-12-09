@@ -3,7 +3,7 @@
 A small Windows tray app that automates the routine stuff before and during gaming:
 
 - **OBS** starts at login, minimized to the tray, **replay buffer already running**, as admin, with no UAC prompt.
-- **Pulsar mouse polling rate** switches to **4000 Hz when a game starts** and back to **1000 Hz when it closes**, plus a hotkey to toggle it.
+- **Pulsar mouse polling rate** switches to **4000 Hz (or 2000 Hz) when a game starts** and back to **1000 Hz when it closes**, plus a hotkey to toggle it.
 - **OBS scenes switch by themselves**: game scene while a game is in front, a desktop scene (with desktop audio on) when you're on the desktop or alt-tabbed.
 - **Audio cues** instead of popups mid-game: clip-saved ding, scene-switch chime, low-battery and problem tones.
 - **Watchdogs** for the things that silently break: OBS crashing (restarted automatically), ExitLag not signed in, OBS not hearing the mic, a clip that didn't finish saving, mouse battery low.
@@ -21,7 +21,8 @@ It never takes focus or draws over a fullscreen game. Everything is one ~50 KB e
 | **OBS at login** | A scheduled task runs `obs64.exe --startreplaybuffer --minimize-to-tray --disable-shutdown-check` with *highest privileges*. That's how OBS runs as admin without a UAC prompt, and admin mode gives OBS GPU priority while a game is running. |
 | **Game detection** | Every 5 s it checks running processes. A game is any program running from a game library folder (Steam, Epic, Riot, Ubisoft) or listed by name. Helpers like crash reporters, anti-cheat and launchers are ignored, and so are non-games inside those folders (Wallpaper Engine, for example). Games are detected as soon as the process starts, before the window appears. |
 | **Mouse 4K / 1K** | It talks straight to the Pulsar receiver over USB HID, using the same commands the official Pulsar app sends. See [`docs/PULSAR-PROTOCOL.md`](docs/PULSAR-PROTOCOL.md). Every change is read back from the mouse to confirm it. |
-| **Hotkey** | `Ctrl+Alt+P` toggles 1000 ↔ 4000 Hz from anywhere, including in games. Tip: in the Pulsar app, bind a mouse button to that key combo to get a 2-rate polling button. The mouse's own polling button cycles through every rate (250 to 8000). |
+| **Game polling rate** | Tray menu → *Game polling rate* → **2000 Hz** or **4000 Hz** picks the in-game rate. *Switch polling rate when a game starts* turns the automatic switch off entirely. Both are saved to `GamingAutomation.ini`, like the scene-switching and mic-check check marks. |
+| **Hotkey** | `Ctrl+Alt+P` toggles 1000 Hz ↔ the game rate from anywhere, including in games. Tip: in the Pulsar app, bind a mouse button to that key combo to get a 2-rate polling button. The mouse's own polling button cycles through every rate (250 to 8000). |
 | **Sleeping mouse** | If the mouse is asleep, a hotkey press is **cancelled** (low tone) rather than queued, so presses can't flood in when it wakes. Automatic game start/stop changes retry until the mouse wakes (they set a fixed rate, so retrying is harmless). |
 | **Battery** | It reads the battery level and charging state from the mouse every 30 s. Warns at 20 % and 10 % unless charging. |
 | **OBS scenes** | Over OBS's built-in websocket: game window in front → your game scene, *Desktop Audio* muted. Anything else → **Desktop** scene (main-monitor capture via Windows Graphics Capture, created automatically), *Desktop Audio* on. Going back to the desktop has to hold for 1.5 s, so quick alt-tabs don't flicker. When a game's window comes to the front, the *Game Capture* source is pointed at that game (capture specific window, matched by exe). OBS's "any fullscreen application" mode misses borderless-fullscreen games like Deadlock. |
@@ -33,14 +34,14 @@ It never takes focus or draws over a fullscreen game. Everything is one ~50 KB e
 
 ### Tray icon
 
-`1K` / `4K` shows the current polling rate. **Green** = a game is running. **Red dot** = ExitLag problem. **Orange bar** = mouse battery low.
+`1K` / `2K` / `4K` shows the current polling rate. **Green** = a game is running. **Red dot** = ExitLag problem. **Orange bar** = mouse battery low.
 Right-click for status (game, mouse, battery, ExitLag, OBS scene, mic) and toggles. Double-click also opens the menu.
 
 ### Sounds
 
 | Sound | Meaning |
 |---|---|
-| Rising two notes / falling two notes | Switched to 4000 Hz / 1000 Hz |
+| Rising two notes / falling two notes | Switched to the game rate / 1000 Hz |
 | Single low tone | Mouse asleep, nothing changed / a clip didn't finish saving |
 | Bright bell | OBS started saving a clip |
 | Three quick rising notes / three quick falling notes | OBS switched desktop → game scene / game → desktop scene |
@@ -86,7 +87,7 @@ To uninstall, delete the two scheduled tasks (`GamingAutomation - OBS`, `GamingA
 ## Command-line helpers
 
 ```
-GamingAutomation.exe polling get | 1000 | 4000 | toggle | battery
+GamingAutomation.exe polling get | 1000 | 2000 | 4000 | toggle | battery
 GamingAutomation.exe micdebug     # 10 s of Windows vs OBS mic levels, side by side
 GamingAutomation.exe micreset     # run the mic fix once, then micdebug
 GamingAutomation.exe popuptest    # popup focus test + fullscreen detection test
@@ -113,10 +114,10 @@ OBS encoder settings used: NVENC H.264, CQP 19, **preset P4**, **multipass off**
 
 | Condition | Tray app | OBS | Polling | Compared with `full`, it shows... |
 |---|---|---|---|---|
-| `full` | on | on | 4000 | (how you normally play) |
-| `1k` | on | on | 1000 | the cost of 4000 Hz polling |
-| `no-obs` | on | off | 4000 | the cost of OBS's replay buffer |
-| `no-tray` | off | on | 4000 | the cost of the tray app itself (not in the default set) |
+| `full` | on | on | game rate | (how you normally play) |
+| `1k` | on | on | 1000 | the cost of the game polling rate (4000 or 2000 Hz) |
+| `no-obs` | on | off | game rate | the cost of OBS's replay buffer |
+| `no-tray` | off | on | game rate | the cost of the tray app itself (not in the default set) |
 | `off` | off | off | 1000 | the total cost |
 
 1. Start the game and get to a repeatable spot (practice range, a replay, an in-game benchmark).

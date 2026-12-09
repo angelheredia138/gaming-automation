@@ -320,6 +320,7 @@ class TrayApp : ApplicationContext
         if (string.IsNullOrEmpty(cfg.ExitLagTask))   // ExitLag names its autostart task after your Windows account
             ThreadPool.QueueUserWorkItem(_ => { cfg.ExitLagTask = Tasks.FindByPrefix("exitlag-") ?? ""; Log.Write("ExitLag task: " + (cfg.ExitLagTask.Length > 0 ? "found" : "not found")); });
         Sound.ClipVolume = cfg.ClipVolume;
+        Microsoft.Win32.SystemEvents.SessionEnding += delegate { sessionEnding = true; };   // OBS closing at shutdown isn't a crash
         if (cfg.ClipSound) clips = new ClipWatcher(cfg.ClipFolder, cfg.ClipPrefix);
 
         new Thread(DeviceLoop) { IsBackground = true, Name = "device" }.Start();
@@ -603,6 +604,7 @@ class TrayApp : ApplicationContext
                     if (Running(cfg.ObsProcess)) CheckRunningObsEncoder(); else StartObs();
                     CheckExitLag(false);
                 }
+                if (obsStarted) WatchObsCrash();
                 string game = Games.FindRunning(cfg);
                 if (game != null && last == null)
                 {
@@ -939,6 +941,75 @@ class TrayApp : ApplicationContext
     }
     int obsStarting;
 
+    // OBS writes %APPDATA%\obs-studio\.sentinel\run_<id> when it starts and deletes it when it closes normally. A file
+    // left behind means it crashed (or was killed), and the next start stops at a "run in Safe Mode?" prompt, even
+    // with --disable-shutdown-check, so OBS sits there unloaded (often hidden behind a game). Starts go through here
+    // with OBS closed, so any marker left is stale: remove it.
+    static readonly string ObsSentinelDir = Environment.ExpandEnvironmentVariables(@"%APPDATA%\obs-studio\.sentinel");
+    void ClearObsCrashMarkers()
+    {
+        if (Running(cfg.ObsProcess)) return;
+        try
+        {
+            if (!Directory.Exists(ObsSentinelDir)) return;
+            int n = 0;
+            foreach (var f in Directory.GetFiles(ObsSentinelDir, "run_*")) { try { File.Delete(f); n++; } catch { } }
+            if (n > 0) Log.Write("OBS: cleared " + n + " crash marker" + (n > 1 ? "s" : "") + " (no Safe Mode prompt)");
+        }
+        catch (Exception ex) { Log.Write("OBS: couldn't clear crash markers (" + ex.Message + ")"); }
+    }
+
+    // True if an OBS that started around `since` left its run marker behind (it didn't close normally).
+    static bool ObsLeftCrashMarker(DateTime since)
+    {
+        try
+        {
+            return Directory.Exists(ObsSentinelDir)
+                && new DirectoryInfo(ObsSentinelDir).GetFiles("run_*").Any(f => f.CreationTime >= since.AddSeconds(-30));
+        }
+        catch { return false; }
+    }
+
+    // Restart OBS if it crashes. Quitting OBS normally (tray > Exit) deletes its marker, so that's left alone; so is
+    // anything during Windows shutdown/sign-out and our own NVENC restarts. Gives up after 3 crashes in 15 minutes
+    // (e.g. a game whose capture keeps crashing it) and says so.
+    DateTime obsUpSince = DateTime.MinValue, obsGoneAt = DateTime.MinValue;
+    readonly List<DateTime> obsCrashRestarts = new List<DateTime>();
+    volatile bool sessionEnding;
+    void WatchObsCrash()
+    {
+        if (Running(cfg.ObsProcess))
+        {
+            obsGoneAt = DateTime.MinValue;
+            if (obsUpSince == DateTime.MinValue)
+            {
+                obsUpSince = DateTime.Now;
+                try { foreach (var p in Process.GetProcessesByName(cfg.ObsProcess)) using (p) if (p.StartTime < obsUpSince) obsUpSince = p.StartTime; } catch { }
+            }
+            return;
+        }
+        if (obsUpSince == DateTime.MinValue) return;   // wasn't running
+        if (sessionEnding || Volatile.Read(ref obsStarting) != 0) { obsUpSince = DateTime.MinValue; return; }
+        if (obsGoneAt == DateTime.MinValue) { obsGoneAt = DateTime.Now; return; }
+        if ((DateTime.Now - obsGoneAt).TotalSeconds < 5) return;   // give a Windows shutdown time to announce itself
+        DateTime since = obsUpSince; obsUpSince = DateTime.MinValue; obsGoneAt = DateTime.MinValue;
+        if (!ObsLeftCrashMarker(since)) { Log.Write("OBS closed"); return; }
+
+        Log.Write("OBS crashed" + (gameName != null ? " (while " + gameName + " was running)" : ""));
+        obsCrashRestarts.RemoveAll(t => (DateTime.Now - t).TotalMinutes > 15);
+        if (obsCrashRestarts.Count >= 3)
+        {
+            Log.Write("OBS: crashed " + (obsCrashRestarts.Count + 1) + " times in 15 min - not restarting it again");
+            Sound.ExitLagProblem();
+            NotifyImportant("obscrash", "OBS keeps crashing", "Clips are NOT being saved. It crashed " + (obsCrashRestarts.Count + 1)
+                + " times in 15 minutes, so it wasn't restarted. Start it from the tray menu.", Bad, () => !Running(cfg.ObsProcess));
+            return;
+        }
+        obsCrashRestarts.Add(DateTime.Now);
+        Log.Write("OBS: restarting after the crash");
+        StartObs();
+    }
+
     // Closes OBS and starts it again with the NVENC check (tray menu, or a running OBS found in the failed state).
     void RestartObs(string why)
     {
@@ -984,6 +1055,7 @@ class TrayApp : ApplicationContext
         {
             DateTime started = DateTime.Now;
             Log.Write("starting OBS (replay buffer, tray)" + (attempt > 1 ? " - attempt " + attempt : ""));
+            ClearObsCrashMarkers();   // also the one our own kill below leaves
             if (!Tasks.Run(cfg.ObsTask)) { Log.Write("could not start OBS task '" + cfg.ObsTask + "'"); return; }
             string result = WaitForNvencResult(started, 60);
             if (result == "ok") { Log.Write("OBS: NVIDIA encoder loaded" + (attempt > 1 ? " on attempt " + attempt : "")); return; }

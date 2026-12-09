@@ -6,7 +6,7 @@ A small Windows tray app that automates the routine stuff before and during gami
 - **Pulsar mouse polling rate** switches to **4000 Hz when a game starts** and back to **1000 Hz when it closes**, plus a hotkey to toggle it.
 - **OBS scenes switch by themselves**: game scene while a game is in front, a desktop scene (with desktop audio on) when you're on the desktop or alt-tabbed.
 - **Audio cues** instead of popups mid-game: clip-saved ding, scene-switch chime, low-battery and problem tones.
-- **Watchdogs** for the things that silently break: ExitLag not signed in, OBS not hearing the mic, a clip that didn't finish saving, mouse battery low.
+- **Watchdogs** for the things that silently break: OBS crashing (restarted automatically), ExitLag not signed in, OBS not hearing the mic, a clip that didn't finish saving, mouse battery low.
 
 It never takes focus or draws over a fullscreen game. Everything is one ~50 KB exe built from a single C# file with the compiler that ships with Windows. There's nothing to install and no runtime to download.
 
@@ -112,6 +112,7 @@ OBS encoder settings used: NVENC H.264, CQP 19, **preset P4**, **multipass off**
 - **Scene switching / mic check say "not connected":** OBS → Tools → WebSocket Server Settings → *Enable WebSocket server* must be on.
 - **Polling changes don't confirm:** the mouse is probably asleep. Move it and try again.
 - **OBS says "Missing Encoders: obs_nvenc_h264_tex":** OBS tests NVENC at startup with a helper program on a short timer. Right after login, with everything else starting, that test can time out, and OBS then disables NVENC for the whole session, so the replay buffer can't record. The app reads OBS's log after starting it and automatically restarts OBS (up to 3 tries) if NVENC failed. Tray → **Restart OBS** does the same by hand.
+- **OBS crashed / didn't come back:** if OBS exits without closing normally, the app restarts it within ~10 s (log: `OBS crashed`). Quitting OBS yourself from its tray menu leaves it closed, and so does a Windows shutdown. After 3 crashes in 15 minutes it stops restarting and warns you instead. A game whose capture keeps crashing OBS would otherwise loop forever. OBS 33 also shows a "run in Safe Mode?" prompt after any crash, even with `--disable-shutdown-check`, and it stays unloaded until someone clicks (often hidden behind a game). OBS marks each run with a `run_*` file in `%APPDATA%\obs-studio\.sentinel` and deletes it on a clean exit, so the app deletes leftover markers before starting OBS and the prompt never appears.
 - **Anything else:** tray → *Open log*.
 
 ---

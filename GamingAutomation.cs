@@ -52,7 +52,7 @@ static class Program
             Sound.Ding(); Thread.Sleep(100);
             Log.Write("nametest: say a clip name now");
             string n = ClipNamer.Listen(c, args.Length > 1 ? args[1] : "default", null, null);
-            Log.Write("nametest: name = " + (n == null ? "(none, the clip would keep its name)" : "\"" + n + "\""));
+            Log.Write("nametest: name = " + (n == null ? "(none, the clip would keep its name)" : n == ClipNamer.Cancelled ? "(cancel, the clip would be deleted)" : "\"" + n + "\""));
             Thread.Sleep(600);
             return n == null ? 2 : 0;
         }
@@ -1630,6 +1630,13 @@ class ClipNamer
         string name = Listen(cfg, micDevice(), game(), Progress(s.Id));
         book.Naming(s.Id, null, 0);
         if (name == null) return;
+        if (name == Cancelled)
+        {
+            // OBS is still writing it; delete it once it lets go. A save that failed still leaves a file to remove.
+            s.WaitSaved(TimeSpan.FromMinutes(3));
+            Deleted(s.Id);
+            return;
+        }
         book.Heard(s.Id, name);   // the hub shows the name now; the file is renamed once OBS has let go of it
         if (!s.WaitSaved(TimeSpan.FromMinutes(3))) { Log.Write("clip name: the clip didn't save, nothing renamed (name was \"" + name + "\")"); return; }
         Named(s.Id, name);
@@ -1651,7 +1658,8 @@ class ClipNamer
                 Sound.Ding();
                 string name = Listen(cfg, micDevice(), game(), Progress(id));
                 book.Naming(id, null, 0);
-                if (name != null) Named(id, name);
+                if (name == Cancelled) Deleted(id);
+                else if (name != null) Named(id, name);
             }
             catch (Exception ex) { Log.Write("clip name: error " + ex.Message); book.Naming(id, null, 0); }
             finally { Interlocked.Exchange(ref busy, 0); }
@@ -1665,6 +1673,13 @@ class ClipNamer
         if (error != null) { Log.Write("clip name: " + error); Sound.Nope(); return; }
         if (cfg.ClipNameReadBack) Speak("Saved: " + name);
         notify("Clip named", name);
+    }
+
+    void Deleted(string id)
+    {
+        string error = book.Delete(id);
+        if (error != null) { Log.Write("clip name: " + error); Sound.Nope(); return; }
+        notify("Clip deleted", "You said \"cancel\". It's in the Recycle Bin.");
     }
 
     // Tells the hub what the namer is doing: listening (the countdown), talking, transcribing.
@@ -1696,7 +1711,8 @@ class ClipNamer
         string text = Whisper.Transcribe(cfg, rec.Samples, rec.Rate, Prompt(cfg, game));
         Log.Write(string.Format("clip name: whisper took {0:0.0} s: \"{1}\"", sw.Elapsed.TotalSeconds, text));
         string name = Clean(text);
-        if (name == null) { Log.Write("clip name: nothing usable (or \"cancel\"), keeping the normal name"); Sound.Nope(); }
+        if (name == null) { Log.Write("clip name: nothing usable, keeping the normal name"); Sound.Nope(); }
+        else if (name == Cancelled) { Log.Write("clip name: \"cancel\", the clip will be deleted"); Sound.Nope(); }
         return name;
     }
 
@@ -1718,7 +1734,11 @@ class ClipNamer
         return System.Text.RegularExpressions.Regex.Replace(game, "-Win64-Shipping$|-Win64$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
     }
 
-    // whisper's text -> a file-name-safe name. null = nothing usable, or you said "cancel".
+    // What Listen and Clean return when you said "cancel": the clip is deleted (to the Recycle Bin), not kept.
+    // "<" and ">" can't be in a file name, so no real name can look like this.
+    public const string Cancelled = "<cancel>";
+
+    // whisper's text -> a file-name-safe name. null = nothing usable (keep the normal name); Cancelled = you said "cancel".
     public static string Clean(string text)
     {
         if (text == null) return null;
@@ -1728,7 +1748,9 @@ class ClipNamer
         t = System.Text.RegularExpressions.Regex.Replace(t, @"[\s,.!?;:]*\b(period|full stop)\b[\s.!?]*$", "", R);   // "...period" ends the name
         t = t.Trim().TrimEnd('.', ',', '!', '?', ';', ':', ' ').Trim();
         if (t.Length == 0) return null;
-        if (System.Text.RegularExpressions.Regex.IsMatch(t, @"^(cancel|never ?mind|no name|skip( it)?|thanks? (you|for watching))$", R)) return null;
+        // "cancel" anywhere in what you said ("oh, cancel", "no cancel that"...) deletes the clip.
+        if (t.IndexOf("cancel", StringComparison.OrdinalIgnoreCase) >= 0) return Cancelled;
+        if (System.Text.RegularExpressions.Regex.IsMatch(t, @"^(never ?mind|no name|skip( it)?|thanks? (you|for watching))$", R)) return null;
         foreach (char c in Path.GetInvalidFileNameChars()) t = t.Replace(c.ToString(), " ");
         t = System.Text.RegularExpressions.Regex.Replace(t, @"\s+", " ").Trim().TrimEnd('.');
         if (t.Length > 80) { int cut = t.LastIndexOf(' ', 80); t = t.Substring(0, cut > 40 ? cut : 80).Trim(); }
@@ -2022,6 +2044,50 @@ class ClipBook
             Update(id, x => { x.Path = to; x.Starred = starred; });
             return null;
         }
+    }
+
+    // You said "cancel": the clip goes to the Recycle Bin and off the hub. Null on success, otherwise why not.
+    public string Delete(string id)
+    {
+        lock (fileOps)
+        {
+            string path;
+            lock (clips)
+            {
+                ClipInfo c;
+                if (!clips.TryGetValue(id, out c)) return "That clip isn't known any more.";
+                path = c.Path;
+            }
+            for (int attempt = 1; File.Exists(path); attempt++)   // OBS or a thumbnailer may still have it open
+            {
+                int code = Recycle(path);
+                if (code == 0 && !File.Exists(path)) break;
+                if (attempt >= 20) return "Couldn't delete " + Path.GetFileName(path) + " (error " + code + ")";
+                Thread.Sleep(500);
+            }
+            lock (clips) clips.Remove(id);
+            Log.Write("clip deleted (said \"cancel\"): " + Path.GetFileName(path));
+        }
+        if (Link != null) Link.SendRemoved(id);
+        return null;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct SHFILEOPSTRUCT
+    {
+        public IntPtr hwnd; public uint wFunc; public string pFrom, pTo; public ushort fFlags;
+        [MarshalAs(UnmanagedType.Bool)] public bool fAnyOperationsAborted;
+        public IntPtr hNameMappings; public string lpszProgressTitle;
+    }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern int SHFileOperation(ref SHFILEOPSTRUCT op);
+
+    // Sends a file to the Recycle Bin without any dialog. 0 on success.
+    static int Recycle(string path)
+    {
+        const uint FO_DELETE = 3;
+        const ushort FOF_SILENT = 0x4, FOF_NOCONFIRMATION = 0x10, FOF_ALLOWUNDO = 0x40, FOF_NOERRORUI = 0x400;
+        var op = new SHFILEOPSTRUCT { wFunc = FO_DELETE, pFrom = Path.GetFullPath(path) + "\0\0", fFlags = (ushort)(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) };
+        return SHFileOperation(ref op);
     }
 
     static bool Same(string a, string b) { return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase); }

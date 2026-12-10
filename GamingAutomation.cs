@@ -42,6 +42,20 @@ static class Program
         if (args.Length >= 1 && args[0].ToLowerInvariant() == "popuptest") { PopupTest(); return 0; }
         if (args.Length >= 1 && args[0].ToLowerInvariant() == "gametest") { GameTest(); return 0; }
         if (args.Length >= 1 && args[0].ToLowerInvariant() == "micdebug") { MicDebug(); return 0; }
+        if (args.Length >= 1 && args[0].ToLowerInvariant() == "nametest")
+        {
+            // Clip naming without a clip: mutes Discord, listens, transcribes, logs the name. Nothing is renamed.
+            var c = Config.Load();
+            string problem = ClipNamer.WhisperProblem(c);
+            if (problem != null) { Log.Write("nametest: " + problem); return 1; }
+            Sound.Volume = c.ChimeVolume; Sound.ClipVolume = c.ClipVolume;
+            Sound.Ding(); Thread.Sleep(100);
+            Log.Write("nametest: say a clip name now");
+            string n = ClipNamer.Listen(c, args.Length > 1 ? args[1] : "default", null, null);
+            Log.Write("nametest: name = " + (n == null ? "(none, the clip would keep its name)" : "\"" + n + "\""));
+            Thread.Sleep(600);
+            return n == null ? 2 : 0;
+        }
         if (args.Length >= 1 && args[0].ToLowerInvariant() == "micreset")
         {
             // Runs the watchdog's fix (device -> Default -> back) once, then measures for 10 s.
@@ -190,6 +204,14 @@ class Config
     public string GameScene = "Scene", DesktopScene = "Desktop", DesktopAudio = "Desktop Audio";
     public string GameCapture = "Game Capture";   // OBS game capture source pointed at the game window in front ("" = leave it alone)
     public string ClipFolder = "", ClipPrefix = "Replay";
+    // clip naming by voice (see ClipNamer)
+    public bool ClipNaming = true, ClipNameMuteDiscord = true, ClipNameReadBack = true;
+    public bool ClipsOnHub = true;   // share clips with the PC Hub through PcHubAgent (see HubLink)
+    public double ClipNameWaitSeconds = 3, ClipNameMaxSeconds = 8, ClipNameSpeechLevel = 0;
+    public string ClipNameWords = "";
+    public string WhisperExe = Path.Combine(Program.Dir, @"tools\whisper\bin\Release\whisper-cli.exe");
+    public string WhisperModel = Path.Combine(Program.Dir, @"tools\whisper\models\ggml-base.en.bin");
+    public int WhisperThreads = 4;
     public string ObsTask = "GamingAutomation - OBS", ObsProcess = "obs64";
     public string ExitLagTask = "", ExitLagProcess = "ExitLag";
     public string ExitLagRestartKey = "";   // empty = read it from ExitLag's own settings
@@ -262,6 +284,17 @@ class Config
                 case "clipvolume": double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out c.ClipVolume); break;
                 case "clipfolder": c.ClipFolder = v; break;
                 case "clipprefix": c.ClipPrefix = v; break;
+                case "clipnaming": c.ClipNaming = v.ToLowerInvariant() == "true"; break;
+                case "clipnamemutediscord": c.ClipNameMuteDiscord = v.ToLowerInvariant() == "true"; break;
+                case "clipnamereadback": c.ClipNameReadBack = v.ToLowerInvariant() == "true"; break;
+                case "clipsonhub": c.ClipsOnHub = v.ToLowerInvariant() == "true"; break;
+                case "clipnamewaitseconds": double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out c.ClipNameWaitSeconds); break;
+                case "clipnamemaxseconds": double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out c.ClipNameMaxSeconds); break;
+                case "clipnamespeechlevel": double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out c.ClipNameSpeechLevel); break;
+                case "clipnamewords": c.ClipNameWords = v; break;
+                case "whisperexe": if (v.Length > 0) c.WhisperExe = Path.Combine(Program.Dir, v); break;
+                case "whispermodel": if (v.Length > 0) c.WhisperModel = Path.Combine(Program.Dir, v); break;
+                case "whisperthreads": int.TryParse(v, out c.WhisperThreads); if (c.WhisperThreads < 1) c.WhisperThreads = 1; break;
                 case "obstask": c.ObsTask = v; break;
                 case "obsprocess": c.ObsProcess = v; break;
                 case "exitlagtask": c.ExitLagTask = v; break;
@@ -310,6 +343,9 @@ class TrayApp : ApplicationContext
     readonly BlockingCollection<Action> deviceQueue = new BlockingCollection<Action>();
     ToolStripMenuItem miGame, miMouse, miBattery, miExitLag, miObs, miMic, miAuto, miGameRate, miHotkey, miExitLagRestart;
     ClipWatcher clips;
+    ClipNamer namer;
+    ClipBook book;
+    volatile string obsMicDevice;         // OBS's mic device id, read by the mic loop (null = not known yet: use the default mic)
 
     // state (written by worker threads, read by UI)
     volatile int knownRate = -1;          // last rate read from the mouse
@@ -350,7 +386,21 @@ class TrayApp : ApplicationContext
             ThreadPool.QueueUserWorkItem(_ => { cfg.ExitLagTask = Tasks.FindByPrefix("exitlag-") ?? ""; Log.Write("ExitLag task: " + (cfg.ExitLagTask.Length > 0 ? "found" : "not found")); });
         Sound.ClipVolume = cfg.ClipVolume;
         Microsoft.Win32.SystemEvents.SessionEnding += delegate { sessionEnding = true; };   // OBS closing at shutdown isn't a crash
-        if (cfg.ClipSound) clips = new ClipWatcher(cfg.ClipFolder, cfg.ClipPrefix);
+        book = new ClipBook(cfg.ClipPrefix, () => gameName);
+        namer = new ClipNamer(cfg, book, () => obsMicDevice, () => gameName, (title, text) => Notify(title, text, Info));
+        string whisperProblem = ClipNamer.WhisperProblem(cfg);
+        if (cfg.ClipNaming && whisperProblem != null)
+        {
+            namer.Enabled = false;
+            Log.Write("clip naming off: " + whisperProblem);
+            NotifyImportant("whisper", "Clip naming is off", "whisper.cpp wasn't found in tools\\whisper (see the README).", Warn, null);
+        }
+        if (cfg.ClipSound || cfg.ClipNaming)
+        {
+            clips = new ClipWatcher(cfg.ClipFolder, cfg.ClipPrefix, cfg.ClipSound, namer, book);
+            book.Watcher = clips;
+            if (cfg.ClipsOnHub && clips.Folder != null && Directory.Exists(clips.Folder)) book.Link = new HubLink(book, namer);
+        }
 
         new Thread(DeviceLoop) { IsBackground = true, Name = "device" }.Start();
         new Thread(WatchLoop) { IsBackground = true, Name = "watch" }.Start();
@@ -394,6 +444,14 @@ class TrayApp : ApplicationContext
         var miMicCheck = new ToolStripMenuItem("Watch for OBS not hearing my mic") { Checked = cfg.MicCheck, CheckOnClick = true };
         miMicCheck.CheckedChanged += delegate { cfg.MicCheck = miMicCheck.Checked; micBroken = false; Log.Write("mic check " + cfg.MicCheck); Config.Save("MicCheck", cfg.MicCheck); };
         m.Items.Add(miMicCheck);
+        var miNaming = new ToolStripMenuItem("Name clips by voice (say it after the ding)") { Checked = cfg.ClipNaming, CheckOnClick = true };
+        miNaming.CheckedChanged += delegate
+        {
+            cfg.ClipNaming = miNaming.Checked; Config.Save("ClipNaming", cfg.ClipNaming);
+            if (namer != null) namer.Enabled = cfg.ClipNaming && ClipNamer.WhisperProblem(cfg) == null;
+            Log.Write("clip naming " + cfg.ClipNaming + (cfg.ClipNaming && clips == null ? " (takes effect after Restart: the clip watcher isn't running)" : ""));
+        };
+        m.Items.Add(miNaming);
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add("Start OBS", null, delegate { ThreadPool.QueueUserWorkItem(_ => StartObs()); });
         m.Items.Add("Restart OBS", null, delegate { RestartObs("from the tray menu"); });
@@ -847,6 +905,7 @@ class TrayApp : ApplicationContext
                 {
                     var s = (Dictionary<string, object>)meters.Request("GetInputSettings", new Dictionary<string, object> { { "inputName", cfg.MicInput } })["inputSettings"];
                     device = s.ContainsKey("device_id") ? s["device_id"] as string : "default";
+                    obsMicDevice = device;
                     muted = (bool)meters.Request("GetInputMute", new Dictionary<string, object> { { "inputName", cfg.MicInput } })["inputMuted"];
                     nextInfo = DateTime.Now.AddSeconds(30);
                     if (win == null || winDevice != device)
@@ -1420,19 +1479,23 @@ class ClipWatcher : IDisposable
 {
     FileSystemWatcher fsw;
     readonly string prefix;
+    readonly bool ding;
+    readonly ClipNamer namer;
+    readonly ClipBook book;
     readonly HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     static readonly string[] VideoExt = { ".mp4", ".mkv", ".mov", ".flv", ".ts", ".m3u8", ".fragmented_mp4" };
 
     public string Folder { get; private set; }
 
-    public ClipWatcher(string folderOverride, string prefix)
+    public ClipWatcher(string folderOverride, string prefix, bool ding, ClipNamer namer, ClipBook book)
     {
-        this.prefix = prefix;
+        this.prefix = prefix; this.ding = ding; this.namer = namer; this.book = book;
         Folder = !string.IsNullOrEmpty(folderOverride) ? folderOverride : ObsRecordingFolder();
         if (string.IsNullOrEmpty(Folder) || !Directory.Exists(Folder)) { Log.Write("clip sound: OBS clip folder not found (" + (Folder ?? "none") + ")"); return; }
         fsw = new FileSystemWatcher(Folder) { IncludeSubdirectories = false, NotifyFilter = NotifyFilters.FileName };
         fsw.Created += (s, e) => OnNew(e.FullPath);
         fsw.Renamed += (s, e) => OnNew(e.FullPath);
+        fsw.Deleted += (s, e) => { if (book != null) book.Deleted(e.FullPath); };
         fsw.EnableRaisingEvents = true;
         Log.Write("clip sound: watching " + Folder);
     }
@@ -1443,13 +1506,27 @@ class ClipWatcher : IDisposable
         if (!name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return;
         if (!VideoExt.Contains(Path.GetExtension(path).ToLowerInvariant())) return;
         lock (seen) { if (!seen.Add(path)) return; }
-        Sound.Ding();
+        if (ding) Sound.Ding();
         Log.Write("clip saving: " + name);
-        ThreadPool.QueueUserWorkItem(_ => WaitDone(path));
+        string id = ClipBook.IdOf(path);
+        if (book != null) book.Saving(id, path);
+        var naming = namer != null ? namer.Begin(path, id) : null;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            long bytes;
+            bool ok = WaitDone(path, ding, out bytes);
+            if (book != null) book.Saved(id, ok, bytes);
+            if (naming != null) naming.Finished(ok);
+        });
     }
 
-    static void WaitDone(string path)
+    // A file this app is about to create (a renamed clip): not a new clip.
+    public void Ignore(string path) { lock (seen) seen.Add(path); }
+
+    // True once OBS has finished writing the clip.
+    static bool WaitDone(string path, bool sound, out long bytes)
     {
+        bytes = 0;
         var start = DateTime.Now;
         while ((DateTime.Now - start).TotalMinutes < 3)
         {
@@ -1461,13 +1538,14 @@ class ClipWatcher : IDisposable
                 using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
                 {
                     long len = f.Length;
-                    if (len > 0) { Log.Write(string.Format("clip saved: {0} ({1:N0} MB, {2:N0} s)", Path.GetFileName(path), len / 1048576.0, (DateTime.Now - start).TotalSeconds)); return; }
+                    if (len > 0) { bytes = len; Log.Write(string.Format("clip saved: {0} ({1:N0} MB, {2:N0} s)", Path.GetFileName(path), len / 1048576.0, (DateTime.Now - start).TotalSeconds)); return true; }
                 }
             }
             catch (IOException) { }      // still being written
             catch (UnauthorizedAccessException) { }
         }
-        if (File.Exists(path)) { Log.Write("clip may have FAILED (never finished or empty): " + Path.GetFileName(path)); Sound.Nope(); }
+        if (File.Exists(path)) { Log.Write("clip may have FAILED (never finished or empty): " + Path.GetFileName(path)); if (sound) Sound.Nope(); }
+        return false;
     }
 
     // Reads the clip folder from OBS's current profile (Advanced output -> RecFilePath, Simple -> FilePath).
@@ -1497,6 +1575,789 @@ class ClipWatcher : IDisposable
     }
 
     public void Dispose() { if (fsw != null) fsw.Dispose(); }
+}
+
+// ---------------------------------------------------------------- clip naming by voice
+// Right after OBS starts saving a clip, the mic is recorded for a few seconds. If you say something, whisper.cpp
+// (tools\whisper, run on the CPU at low priority) turns it into text, and once OBS has finished writing the clip
+// it's renamed "Replay <date> - <what you said>.mp4". Say nothing and the clip keeps its name. While it listens,
+// PcHubAgent (the PC Hub's agent) self-mutes you in Discord if you're in a call, so friends don't hear the name.
+class ClipNamer
+{
+    public class Session
+    {
+        public readonly string Path, Id;
+        readonly ManualResetEvent done = new ManualResetEvent(false);
+        volatile bool saved;
+        public Session(string path, string id) { Path = path; Id = id; }
+        public void Finished(bool ok) { saved = ok; done.Set(); }
+        public bool WaitSaved(TimeSpan max) { return done.WaitOne(max) && saved; }
+    }
+
+    readonly Config cfg;
+    readonly ClipBook book;
+    readonly Func<string> micDevice, game;
+    readonly Action<string, string> notify;
+    int busy;   // 1 while a clip is being named; a clip saved meanwhile just isn't named
+    public volatile bool Enabled;
+
+    public ClipNamer(Config cfg, ClipBook book, Func<string> micDevice, Func<string> game, Action<string, string> notify)
+    {
+        this.cfg = cfg; this.book = book; this.micDevice = micDevice; this.game = game; this.notify = notify;
+        Enabled = cfg.ClipNaming;
+    }
+
+    public static string WhisperProblem(Config c)
+    {
+        if (!File.Exists(c.WhisperExe)) return "whisper not found: " + c.WhisperExe;
+        if (!File.Exists(c.WhisperModel)) return "whisper model not found: " + c.WhisperModel;
+        return null;
+    }
+
+    // Called by the clip watcher the moment OBS starts saving. Returns null when this clip won't be named.
+    public Session Begin(string path, string id)
+    {
+        if (!Enabled) return null;
+        if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) { Log.Write("clip name: still naming the last clip, this one keeps its name"); return null; }
+        var s = new Session(path, id);
+        new Thread(() => { try { Run(s); } catch (Exception ex) { Log.Write("clip name: error " + ex.Message); } finally { Interlocked.Exchange(ref busy, 0); } })
+            { IsBackground = true, Name = "clipname" }.Start();
+        return s;
+    }
+
+    void Run(Session s)
+    {
+        string name = Listen(cfg, micDevice(), game(), Progress(s.Id));
+        book.Naming(s.Id, null, 0);
+        if (name == null) return;
+        book.Heard(s.Id, name);   // the hub shows the name now; the file is renamed once OBS has let go of it
+        if (!s.WaitSaved(TimeSpan.FromMinutes(3))) { Log.Write("clip name: the clip didn't save, nothing renamed (name was \"" + name + "\")"); return; }
+        Named(s.Id, name);
+    }
+
+    // The hub's Retry: listen again (ding, Discord mute, countdown on the hub) and rename the clip from its
+    // original name. Saying nothing keeps the current name. Returns null once it's listening, or why it can't.
+    public string Retry(string id)
+    {
+        if (!Enabled) return "Clip naming is off on the PC.";
+        string problem = book.CanChange(id);
+        if (problem != null) return problem;
+        if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) return "Still naming another clip.";
+        Log.Write("clip name: retrying " + id);
+        new Thread(() =>
+        {
+            try
+            {
+                Sound.Ding();
+                string name = Listen(cfg, micDevice(), game(), Progress(id));
+                book.Naming(id, null, 0);
+                if (name != null) Named(id, name);
+            }
+            catch (Exception ex) { Log.Write("clip name: error " + ex.Message); book.Naming(id, null, 0); }
+            finally { Interlocked.Exchange(ref busy, 0); }
+        }) { IsBackground = true, Name = "clipname" }.Start();
+        return null;
+    }
+
+    void Named(string id, string name)
+    {
+        string error = book.SetName(id, name);
+        if (error != null) { Log.Write("clip name: " + error); Sound.Nope(); return; }
+        if (cfg.ClipNameReadBack) Speak("Saved: " + name);
+        notify("Clip named", name);
+    }
+
+    // Tells the hub what the namer is doing: listening (the countdown), talking, transcribing.
+    Action<string> Progress(string id)
+    {
+        int waitMs = (int)(cfg.ClipNameWaitSeconds * 1000);
+        return state => book.Naming(id, state, waitMs);
+    }
+
+    // Records until you've said something and paused (or nothing within ClipNameWaitSeconds), with Discord muted
+    // meanwhile, then transcribes it. Returns the cleaned-up name, or null for "keep the normal name".
+    // progress (may be null) hears "listening", "talking" once speech starts, then "transcribing".
+    public static string Listen(Config cfg, string micDevice, string game, Action<string> progress)
+    {
+        if (progress == null) progress = delegate { };
+        DiscordMute mute = cfg.ClipNameMuteDiscord ? DiscordMute.Begin() : null;
+        MicRecorder.Result rec;
+        progress("listening");
+        try { rec = MicRecorder.Record(micDevice, cfg.ClipNameWaitSeconds, cfg.ClipNameMaxSeconds, cfg.ClipNameSpeechLevel, () => progress("talking")); }
+        finally { if (mute != null) mute.End(); }
+        Log.Write(string.Format("clip name: {0} (noise {1:0} dB, loudest {2:0} dB, threshold {3:0} dB{4})",
+            rec.Speech ? string.Format("heard {0:0.0} s of speech", rec.SpeechSeconds) : "nothing said",
+            Db(rec.Noise), Db(rec.Loudest), Db(rec.Threshold), mute != null ? ", Discord " + mute.Outcome : ""));
+        if (!rec.Speech) return null;
+        Sound.NameHeard();
+        progress("transcribing");
+
+        var sw = Stopwatch.StartNew();
+        string text = Whisper.Transcribe(cfg, rec.Samples, rec.Rate, Prompt(cfg, game));
+        Log.Write(string.Format("clip name: whisper took {0:0.0} s: \"{1}\"", sw.Elapsed.TotalSeconds, text));
+        string name = Clean(text);
+        if (name == null) { Log.Write("clip name: nothing usable (or \"cancel\"), keeping the normal name"); Sound.Nope(); }
+        return name;
+    }
+
+    static double Db(double rms) { return 20 * Math.Log10(Math.Max(rms, 1e-6)); }
+
+    // Words whisper should expect: the game's name plus ClipNameWords from the settings (agents, maps, weapons...).
+    static string Prompt(Config cfg, string game)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrEmpty(game)) parts.Add(GameLabel(game));
+        if (!string.IsNullOrEmpty(cfg.ClipNameWords)) parts.Add(cfg.ClipNameWords);
+        return parts.Count == 0 ? null : "Clip name. " + string.Join(", ", parts) + ".";
+    }
+
+    // "VALORANT-Win64-Shipping" -> "VALORANT"
+    public static string GameLabel(string game)
+    {
+        if (string.IsNullOrEmpty(game)) return null;
+        return System.Text.RegularExpressions.Regex.Replace(game, "-Win64-Shipping$|-Win64$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    }
+
+    // whisper's text -> a file-name-safe name. null = nothing usable, or you said "cancel".
+    public static string Clean(string text)
+    {
+        if (text == null) return null;
+        var R = System.Text.RegularExpressions.RegexOptions.IgnoreCase;
+        string t = System.Text.RegularExpressions.Regex.Replace(text, @"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*", " ");   // [BLANK_AUDIO], (laughs), *music*
+        t = System.Text.RegularExpressions.Regex.Replace(t, @"\s+", " ").Trim();
+        t = System.Text.RegularExpressions.Regex.Replace(t, @"[\s,.!?;:]*\b(period|full stop)\b[\s.!?]*$", "", R);   // "...period" ends the name
+        t = t.Trim().TrimEnd('.', ',', '!', '?', ';', ':', ' ').Trim();
+        if (t.Length == 0) return null;
+        if (System.Text.RegularExpressions.Regex.IsMatch(t, @"^(cancel|never ?mind|no name|skip( it)?|thanks? (you|for watching))$", R)) return null;
+        foreach (char c in Path.GetInvalidFileNameChars()) t = t.Replace(c.ToString(), " ");
+        t = System.Text.RegularExpressions.Regex.Replace(t, @"\s+", " ").Trim().TrimEnd('.');
+        if (t.Length > 80) { int cut = t.LastIndexOf(' ', 80); t = t.Substring(0, cut > 40 ? cut : 80).Trim(); }
+        return t.Length == 0 ? null : t;
+    }
+
+    static void Speak(string text)
+    {
+        // Windows' own voice (SAPI), late-bound so the build needs no extra reference.
+        object voice = null;
+        try
+        {
+            var t = Type.GetTypeFromProgID("SAPI.SpVoice");
+            voice = Activator.CreateInstance(t);
+            t.InvokeMember("Volume", System.Reflection.BindingFlags.SetProperty, null, voice, new object[] { (int)Math.Max(10, Math.Min(100, Sound.ClipVolume * 200)) });
+            t.InvokeMember("Rate", System.Reflection.BindingFlags.SetProperty, null, voice, new object[] { 1 });
+            t.InvokeMember("Speak", System.Reflection.BindingFlags.InvokeMethod, null, voice, new object[] { text, 0 /*synchronous*/ });
+        }
+        catch (Exception ex) { Log.Write("clip name: read-back failed (" + ex.Message + ")"); }
+        finally { if (voice != null) try { Marshal.ReleaseComObject(voice); } catch { } }
+    }
+}
+
+// Holds you self-muted in Discord through PcHubAgent's local pipe (\\.\pipe\PcHubAgent.Local). The agent only
+// mutes if you're in a call and not muted already, and unmutes when End() is called or this program's end of the
+// pipe closes, so a crash here can't leave you muted. Without the agent running, nothing happens.
+class DiscordMute
+{
+    System.IO.Pipes.NamedPipeClientStream pipe;
+    StreamReader reader;
+    StreamWriter writer;
+    public string Outcome = "not tried";
+
+    public static DiscordMute Begin()
+    {
+        var m = new DiscordMute();
+        try
+        {
+            m.pipe = new System.IO.Pipes.NamedPipeClientStream(".", "PcHubAgent.Local", System.IO.Pipes.PipeDirection.InOut);
+            m.pipe.Connect(300);
+            m.reader = new StreamReader(m.pipe, new UTF8Encoding(false));
+            m.writer = new StreamWriter(m.pipe, new UTF8Encoding(false)) { AutoFlush = true };
+            m.Outcome = m.Ask("mute", 2000) ?? "no answer";
+        }
+        catch (TimeoutException) { m.Outcome = "agent not running"; m.Close(); }
+        catch (Exception ex) { m.Outcome = "agent unreachable (" + ex.Message + ")"; m.Close(); }
+        return m;
+    }
+
+    public void End()
+    {
+        if (pipe == null) return;
+        if (Outcome == "muted") { string r = Ask("unmute", 2000); if (r != "ok") Log.Write("clip name: Discord unmute answered " + (r ?? "nothing") + " (the agent unmutes when the pipe closes)"); }
+        Close();
+    }
+
+    string Ask(string cmd, int timeoutMs)
+    {
+        try
+        {
+            writer.WriteLine(cmd);
+            var t = System.Threading.Tasks.Task.Run(() => reader.ReadLine());
+            return t.Wait(timeoutMs) ? t.Result : null;
+        }
+        catch { return null; }
+    }
+
+    void Close() { try { if (pipe != null) pipe.Dispose(); } catch { } pipe = null; }
+}
+
+// ---------------------------------------------------------------- clips on the PC Hub
+// The clips this app has seen, with what's happening to each (saving, listening for a name...), and the file
+// operations the hub can ask for: rename (Retry), back to the original name (Undo), and star (move into the
+// clip folder's Starred subfolder, and back). Every change is sent to the hub through HubLink.
+// A clip's id is its original file name without the extension ("Replay 2026-12-09 18-23-51"): a spoken name
+// is added after " - ", so the id survives renames, moves and restarts.
+class ClipInfo
+{
+    public string Id, Path, Name, Game, Save = "saved", Naming;
+    public DateTime SavedAt;
+    public long Bytes;
+    public bool Starred;
+    public int ListenMs;
+
+    public Dictionary<string, object> ToJson()
+    {
+        var d = new Dictionary<string, object>();
+        d["id"] = Id; d["path"] = Path; d["file"] = System.IO.Path.GetFileName(Path); d["name"] = Name; d["game"] = Game;
+        d["savedAt"] = SavedAt.ToString("o"); d["bytes"] = Bytes; d["starred"] = Starred;
+        d["save"] = Save; d["naming"] = Naming; d["listenMs"] = ListenMs;
+        return d;
+    }
+}
+
+class ClipBook
+{
+    public const int MaxClips = 20;
+    readonly string prefix;
+    readonly Func<string> game;
+    readonly Dictionary<string, ClipInfo> clips = new Dictionary<string, ClipInfo>(StringComparer.OrdinalIgnoreCase);
+    readonly object fileOps = new object();   // one rename or move at a time
+    public ClipWatcher Watcher;
+    public HubLink Link;
+    static readonly string[] VideoExt = { ".mp4", ".mkv", ".mov", ".flv", ".ts" };
+
+    public ClipBook(string prefix, Func<string> game) { this.prefix = prefix; this.game = game; }
+
+    string Folder { get { return Watcher != null ? Watcher.Folder : null; } }
+    string StarredFolder { get { return Folder == null ? null : Path.Combine(Folder, "Starred"); } }
+
+    public static string IdOf(string path)
+    {
+        string stem = Path.GetFileNameWithoutExtension(path);
+        int i = stem.IndexOf(" - ", StringComparison.Ordinal);
+        return i > 0 ? stem.Substring(0, i) : stem;
+    }
+
+    static string NameOf(string path)
+    {
+        string stem = Path.GetFileNameWithoutExtension(path);
+        int i = stem.IndexOf(" - ", StringComparison.Ordinal);
+        return i > 0 ? stem.Substring(i + 3) : null;
+    }
+
+    // OBS names clips "Replay 2026-12-09 18-23-51"; anything else uses the file's time.
+    static DateTime SavedAtOf(string id, string path)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(id, @"\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}");
+        DateTime t;
+        if (m.Success && DateTime.TryParseExact(m.Value, "yyyy-MM-dd HH-mm-ss", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeLocal, out t))
+            return DateTime.SpecifyKind(t, DateTimeKind.Local);
+        try { return File.GetLastWriteTime(path); } catch { return DateTime.Now; }
+    }
+
+    // ---- what the watcher and the namer report
+
+    public void Saving(string id, string path)
+    {
+        ClipInfo c;
+        lock (clips)
+        {
+            c = new ClipInfo { Id = id, Path = path, Game = ClipNamer.GameLabel(game()), SavedAt = SavedAtOf(id, path), Save = "saving" };
+            clips[id] = c;
+            if (clips.Count > MaxClips * 3)
+                foreach (var old in clips.Values.OrderBy(x => x.SavedAt).Take(clips.Count - MaxClips * 2).ToList()) clips.Remove(old.Id);
+        }
+        Changed(c);
+    }
+
+    public void Saved(string id, bool ok, long bytes) { Update(id, c => { c.Save = ok ? "saved" : "failed"; if (ok) c.Bytes = bytes; }); }
+
+    // state: "listening", "talking", "transcribing", or null when the namer is done with the clip.
+    public void Naming(string id, string state, int listenMs) { Update(id, c => { c.Naming = state; c.ListenMs = state == "listening" ? listenMs : 0; }); }
+
+    // A name was heard; the file isn't renamed until OBS has finished writing it.
+    public void Heard(string id, string name) { Update(id, c => c.Name = name); }
+
+    // The watcher saw a file go away. Our own moves hold fileOps and update the path first, so they don't count.
+    public void Deleted(string path)
+    {
+        string gone = null;
+        lock (fileOps)
+        lock (clips)
+        {
+            ClipInfo c;
+            if (clips.TryGetValue(IdOf(path), out c) && string.Equals(c.Path, path, StringComparison.OrdinalIgnoreCase) && !File.Exists(path))
+            { clips.Remove(c.Id); gone = c.Id; }
+        }
+        if (gone != null && Link != null) Link.SendRemoved(gone);
+    }
+
+    void Update(string id, Action<ClipInfo> change)
+    {
+        ClipInfo c;
+        lock (clips) { if (!clips.TryGetValue(id, out c)) return; change(c); }
+        Changed(c);
+    }
+
+    void Changed(ClipInfo c)
+    {
+        var link = Link;
+        if (link == null) return;
+        Dictionary<string, object> json;
+        lock (clips) json = c.ToJson();
+        link.SendClip(json);
+    }
+
+    // ---- the hub's view
+
+    // The newest clips in the folder and its Starred subfolder, merged with what's known about each.
+    public List<Dictionary<string, object>> Recent()
+    {
+        var files = new List<FileInfo>();
+        foreach (var dir in new[] { Folder, StarredFolder })
+        {
+            if (dir == null || !Directory.Exists(dir)) continue;
+            try
+            {
+                files.AddRange(new DirectoryInfo(dir).GetFiles(prefix + "*")
+                    .Where(f => VideoExt.Contains(f.Extension.ToLowerInvariant())));
+            }
+            catch (Exception ex) { Log.Write("PC Hub: couldn't list " + dir + " (" + ex.Message + ")"); }
+        }
+        var result = new List<Dictionary<string, object>>();
+        lock (clips)
+        {
+            foreach (var f in files.OrderByDescending(f => SavedAtOf(IdOf(f.FullName), f.FullName)).Take(MaxClips))
+            {
+                string id = IdOf(f.FullName);
+                ClipInfo c;
+                if (!clips.TryGetValue(id, out c) || !File.Exists(c.Path))
+                {
+                    c = new ClipInfo { Id = id, SavedAt = SavedAtOf(id, f.FullName) };
+                    clips[id] = c;
+                }
+                c.Path = f.FullName;
+                if (c.Save != "saving") { c.Bytes = f.Length; c.Name = NameOf(f.FullName); }
+                c.Starred = string.Equals(f.DirectoryName, StarredFolder, StringComparison.OrdinalIgnoreCase);
+                result.Add(c.ToJson());
+            }
+        }
+        return result;
+    }
+
+    // ---- what the hub can ask for
+
+    // Null if the clip can be renamed or moved now, otherwise why not.
+    public string CanChange(string id)
+    {
+        lock (clips)
+        {
+            ClipInfo c;
+            if (!clips.TryGetValue(id, out c) || !File.Exists(c.Path)) return "That clip isn't on the PC any more.";
+            if (c.Save == "saving") return "The clip is still saving.";
+            if (c.Naming != null) return "The clip is being named.";
+            return null;
+        }
+    }
+
+    // Renames the clip to "<id> - <name>", or back to "<id>" when name is null. Null on success, otherwise why not.
+    public string SetName(string id, string name)
+    {
+        lock (fileOps)
+        {
+            ClipInfo c; string from;
+            lock (clips)
+            {
+                if (!clips.TryGetValue(id, out c) || !File.Exists(c.Path)) return "That clip isn't on the PC any more.";
+                if (c.Save == "saving") return "The clip is still saving.";
+                from = c.Path;
+            }
+            string dir = Path.GetDirectoryName(from), ext = Path.GetExtension(from);
+            string stem = id + (name == null ? "" : " - " + name);
+            string to = Path.Combine(dir, stem + ext);
+            if (name == null && File.Exists(to) && !Same(to, from)) return "A clip called " + Path.GetFileName(to) + " is already there.";
+            for (int n = 2; File.Exists(to) && !Same(to, from); n++) to = Path.Combine(dir, stem + " (" + n + ")" + ext);
+            string error = Move(from, to);
+            if (error != null) { Update(id, x => x.Name = NameOf(from)); return error; }
+            Log.Write("clip name: renamed to " + Path.GetFileName(to));
+            Update(id, x => { x.Path = to; x.Name = NameOf(to); });
+            return null;
+        }
+    }
+
+    public string Undo(string id)
+    {
+        string problem = CanChange(id);
+        return problem ?? SetName(id, null);
+    }
+
+    // Star: into the clip folder's Starred subfolder. Unstar: back out.
+    public string Star(string id, bool starred)
+    {
+        string problem = CanChange(id);
+        if (problem != null) return problem;
+        if (Folder == null) return "The clip folder isn't known.";
+        lock (fileOps)
+        {
+            string from;
+            lock (clips) from = clips[id].Path;
+            string dir = starred ? StarredFolder : Folder;
+            string to = Path.Combine(dir, Path.GetFileName(from));
+            if (!Same(to, from))
+            {
+                if (File.Exists(to)) return "A clip called " + Path.GetFileName(to) + " is already there.";
+                try { Directory.CreateDirectory(dir); } catch (Exception ex) { return "Couldn't make the Starred folder (" + ex.Message + ")."; }
+                string error = Move(from, to);
+                if (error != null) return error;
+                Log.Write("clip " + (starred ? "starred: " : "unstarred: ") + Path.GetFileName(to));
+            }
+            Update(id, x => { x.Path = to; x.Starred = starred; });
+            return null;
+        }
+    }
+
+    static bool Same(string a, string b) { return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase); }
+
+    // Retries while something (OBS, a thumbnailer, a player) still has the file open.
+    string Move(string from, string to)
+    {
+        if (Watcher != null) Watcher.Ignore(to);   // a clip landing in the folder would otherwise ding as a new one
+        for (int attempt = 1; ; attempt++)
+        {
+            try { File.Move(from, to); return null; }
+            catch (Exception ex)
+            {
+                if (!File.Exists(from)) return "That clip isn't on the PC any more.";
+                if (attempt >= 20) return "Couldn't rename " + Path.GetFileName(from) + " (" + ex.Message + ")";
+                Thread.Sleep(500);
+            }
+        }
+    }
+}
+
+// The connection to PcHubAgent's local pipe (\\.\pipe\PcHubAgent.Local), kept open while both run, so the hub
+// shows clips. JSON, one message per line. To the agent: {"type":"hello","clips":[...]} on every connect (the newest
+// clips), then {"type":"clip","clip":{...}} whenever one changes, {"type":"removed","id":...} when one is deleted,
+// and {"type":"result","req":...,"ok":...,"error":...} for each command. From the agent:
+// {"type":"command","req":...,"cmd":"star"|"undoName"|"retryName","id":...,"value":true|false}.
+// The Discord mute keeps its own short connection (DiscordMute), so a crash here can't leave anyone muted.
+class HubLink
+{
+    readonly ClipBook book;
+    readonly ClipNamer namer;
+    // Outgoing lines wait here for the writer thread, so whoever sends (the clip watcher, the namer)
+    // never waits on the pipe. Lock it for writer, outbox and json (JavaScriptSerializer isn't thread-safe).
+    readonly Queue<string> outbox = new Queue<string>();
+    readonly System.Web.Script.Serialization.JavaScriptSerializer json = new System.Web.Script.Serialization.JavaScriptSerializer();
+    StreamWriter writer;   // null while not connected
+
+    public HubLink(ClipBook book, ClipNamer namer)
+    {
+        this.book = book; this.namer = namer;
+        new Thread(Loop) { IsBackground = true, Name = "hublink" }.Start();
+    }
+
+    void Loop()
+    {
+        string lastProblem = null;
+        while (true)
+        {
+            string problem = null;
+            try
+            {
+                // Asynchronous: Windows runs one synchronous read or write at a time on a handle, so with
+                // a plain pipe, a write waits behind the ReadLine that's waiting for commands, forever.
+                using (var pipe = new System.IO.Pipes.NamedPipeClientStream(".", "PcHubAgent.Local",
+                    System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous))
+                {
+                    pipe.Connect(2000);
+                    var reader = new StreamReader(pipe, new UTF8Encoding(false));
+                    var w = new StreamWriter(pipe, new UTF8Encoding(false)) { AutoFlush = true };
+                    var hello = new Dictionary<string, object>();
+                    hello["type"] = "hello"; hello["clips"] = book.Recent();
+                    string helloLine;
+                    lock (outbox) helloLine = json.Serialize(hello);
+                    w.WriteLine(helloLine);
+                    lock (outbox) { outbox.Clear(); writer = w; }
+                    var p = pipe;
+                    new Thread(() => WriteLoop(w, p)) { IsBackground = true, Name = "hublink-write" }.Start();
+                    Log.Write("PC Hub: connected to the agent");
+                    lastProblem = null;
+                    string line;
+                    while ((line = reader.ReadLine()) != null) Handle(line);
+                    problem = "the agent closed the link";
+                }
+            }
+            catch (TimeoutException) { problem = "agent not running"; }
+            catch (Exception ex) { problem = "link failed (" + ex.Message + ")"; }
+            lock (outbox) { writer = null; outbox.Clear(); Monitor.PulseAll(outbox); }
+            if (problem != lastProblem) { Log.Write("PC Hub: " + problem + "; retrying every few seconds"); lastProblem = problem; }
+            Thread.Sleep(5000);
+        }
+    }
+
+    void Handle(string line)
+    {
+        Dictionary<string, object> msg;
+        try { msg = json.Deserialize<Dictionary<string, object>>(line); } catch { return; }
+        if (msg == null || Str(msg, "type") != "command") return;
+        string req = Str(msg, "req"), cmd = Str(msg, "cmd"), id = Str(msg, "id");
+        object v; bool value = msg.TryGetValue("value", out v) && v is bool && (bool)v;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            string error;
+            try
+            {
+                if (string.IsNullOrEmpty(id)) error = "No clip given.";
+                else if (cmd == "star") error = book.Star(id, value);
+                else if (cmd == "undoName") error = book.Undo(id);
+                else if (cmd == "retryName") error = namer.Retry(id);
+                else error = "Unknown command " + cmd + ".";
+            }
+            catch (Exception ex) { error = ex.Message; }
+            if (error != null) Log.Write("PC Hub: " + cmd + " " + id + " refused: " + error);
+            var result = new Dictionary<string, object>();
+            result["type"] = "result"; result["req"] = req; result["ok"] = error == null; result["error"] = error;
+            Send(result);
+        });
+    }
+
+    static string Str(Dictionary<string, object> d, string key) { object v; return d.TryGetValue(key, out v) && v != null ? v.ToString() : null; }
+
+    public void SendClip(Dictionary<string, object> clip)
+    {
+        var m = new Dictionary<string, object>();
+        m["type"] = "clip"; m["clip"] = clip;
+        Send(m);
+    }
+
+    public void SendRemoved(string id)
+    {
+        var m = new Dictionary<string, object>();
+        m["type"] = "removed"; m["id"] = id;
+        Send(m);
+    }
+
+    void Send(Dictionary<string, object> message)
+    {
+        lock (outbox)
+        {
+            if (writer == null) return;   // not connected: the next hello carries the news
+            outbox.Enqueue(json.Serialize(message));
+            Monitor.Pulse(outbox);
+        }
+    }
+
+    // Writes queued lines for one connection, until it ends. A failed write closes the pipe, so the
+    // reader loop notices and reconnects.
+    void WriteLoop(StreamWriter w, Stream pipe)
+    {
+        while (true)
+        {
+            string line;
+            lock (outbox)
+            {
+                while (writer == w && outbox.Count == 0) Monitor.Wait(outbox);
+                if (writer != w) return;
+                line = outbox.Dequeue();
+            }
+            try { w.WriteLine(line); }
+            catch (Exception)
+            {
+                try { pipe.Dispose(); } catch { }
+                return;
+            }
+        }
+    }
+}
+
+// Records the mic (OBS's mic device, through a shared WASAPI capture stream) with a simple voice detector:
+// waits up to waitSeconds for speech to start, then stops after ~0.9 s of quiet, or at maxSeconds.
+static class MicRecorder
+{
+    public class Result { public short[] Samples; public int Rate; public bool Speech; public double SpeechSeconds, Noise, Loudest, Threshold; }
+
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumeratorCom { }
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumerator
+    {
+        void EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr devices);
+        void GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+        void GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDevice device);
+    }
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDevice { void Activate(ref Guid iid, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object iface); }
+    [ComImport, Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioClient
+    {
+        void Initialize(int shareMode, int streamFlags, long bufferDuration, long periodicity, IntPtr format, IntPtr sessionGuid);
+        void GetBufferSize(out uint frames);
+        void GetStreamLatency(out long latency);
+        void GetCurrentPadding(out uint padding);
+        [PreserveSig] int IsFormatSupported(int shareMode, IntPtr format, out IntPtr closest);
+        void GetMixFormat(out IntPtr format);
+        void GetDevicePeriod(out long def, out long min);
+        void Start();
+        void Stop();
+        void Reset();
+        void SetEventHandle(IntPtr handle);
+        void GetService(ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object service);
+    }
+    [ComImport, Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioCaptureClient
+    {
+        [PreserveSig] int GetBuffer(out IntPtr data, out uint frames, out uint flags, out ulong devicePosition, out ulong qpcPosition);
+        [PreserveSig] int ReleaseBuffer(uint frames);
+        [PreserveSig] int GetNextPacketSize(out uint frames);
+    }
+
+    // level: speech threshold as RMS (0..1); 0 = automatic (4x the mic's noise floor, at least -42 dB).
+    // onSpeech (may be null) runs once, when speech starts.
+    public static Result Record(string deviceId, double waitSeconds, double maxSeconds, double level, Action onSpeech)
+    {
+        IMMDevice device = null; IAudioClient client = null; IAudioCaptureClient capture = null;
+        var res = new Result();
+        var mono = new List<short>(48000 * 8);
+        try
+        {
+            var en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCom();
+            try
+            {
+                if (string.IsNullOrEmpty(deviceId) || deviceId == "default") en.GetDefaultAudioEndpoint(1 /*capture*/, 0, out device);
+                else en.GetDevice(deviceId, out device);
+            }
+            finally { Marshal.ReleaseComObject(en); }
+            object o; Guid iid = typeof(IAudioClient).GUID;
+            device.Activate(ref iid, 23, IntPtr.Zero, out o);
+            client = (IAudioClient)o;
+            IntPtr fmt; client.GetMixFormat(out fmt);
+            int channels, rate, bits; bool isFloat;
+            try
+            {
+                int tag = (ushort)Marshal.ReadInt16(fmt, 0);
+                channels = Marshal.ReadInt16(fmt, 2); rate = Marshal.ReadInt32(fmt, 4); bits = Marshal.ReadInt16(fmt, 14);
+                if (tag == 0xFFFE) tag = (ushort)Marshal.ReadInt16(fmt, 24);   // WAVEFORMATEXTENSIBLE: real format is in SubFormat
+                isFloat = tag == 3;
+                client.Initialize(0 /*shared*/, 0, 10000000 /*1 s buffer*/, 0, fmt, IntPtr.Zero);
+            }
+            finally { Marshal.FreeCoTaskMem(fmt); }
+            if (!(isFloat && bits == 32) && bits != 16) throw new Exception("unsupported mic format (" + bits + " bit)");
+            Guid iidCap = typeof(IAudioCaptureClient).GUID;
+            client.GetService(ref iidCap, out o);
+            capture = (IAudioCaptureClient)o;
+            res.Rate = rate;
+
+            int frameLen = rate / 50;                     // 20 ms analysis frames
+            double noise = 0.003, loudest = 0, threshold = 0;
+            var recent = new Queue<bool>();               // last 10 frames: voiced?
+            int voicedInWindow = 0, quietRun = 0, speechFrames = 0, analysed = 0;
+            bool speech = false;
+            var sw = Stopwatch.StartNew();
+            float[] fbuf = new float[0]; short[] sbuf = new short[0];
+            client.Start();
+            while (true)
+            {
+                Thread.Sleep(20);
+                uint packet;
+                while (capture.GetNextPacketSize(out packet) == 0 && packet > 0)
+                {
+                    IntPtr data; uint frames, flags; ulong p1, p2;
+                    if (capture.GetBuffer(out data, out frames, out flags, out p1, out p2) != 0) break;
+                    int n = (int)frames * channels;
+                    if ((flags & 2) != 0) { for (int i = 0; i < frames; i++) mono.Add(0); }   // AUDCLNT_BUFFERFLAGS_SILENT
+                    else if (isFloat)
+                    {
+                        if (fbuf.Length < n) fbuf = new float[n];
+                        Marshal.Copy(data, fbuf, 0, n);
+                        for (int i = 0; i < frames; i++) { float sum = 0; for (int c = 0; c < channels; c++) sum += fbuf[i * channels + c]; mono.Add((short)Math.Max(-32768, Math.Min(32767, sum / channels * 32767))); }
+                    }
+                    else
+                    {
+                        if (sbuf.Length < n) sbuf = new short[n];
+                        Marshal.Copy(data, sbuf, 0, n);
+                        for (int i = 0; i < frames; i++) { int sum = 0; for (int c = 0; c < channels; c++) sum += sbuf[i * channels + c]; mono.Add((short)(sum / channels)); }
+                    }
+                    capture.ReleaseBuffer(frames);
+                }
+
+                // voice detection over the new complete 20 ms frames
+                while (analysed + frameLen <= mono.Count)
+                {
+                    double sq = 0;
+                    for (int i = analysed; i < analysed + frameLen; i++) { double v = mono[i] / 32768.0; sq += v * v; }
+                    analysed += frameLen;
+                    double rms = Math.Sqrt(sq / frameLen);
+                    loudest = Math.Max(loudest, rms);
+                    if (rms < noise) noise = rms; else if (!speech) noise += (rms - noise) * 0.005;   // follows the floor, rises slowly
+                    threshold = level > 0 ? level : Math.Max(0.008, noise * 4);
+                    bool voiced = rms > threshold;
+                    recent.Enqueue(voiced); if (voiced) voicedInWindow++;
+                    if (recent.Count > 10 && recent.Dequeue()) voicedInWindow--;
+                    if (!speech && voicedInWindow >= 6) { speech = true; if (onSpeech != null) try { onSpeech(); } catch { } }   // 120 ms of voice in a 200 ms window
+                    if (speech) { if (voiced) { speechFrames++; quietRun = 0; } else quietRun++; }
+                }
+                double secs = sw.Elapsed.TotalSeconds;
+                if (speech && quietRun >= 45) break;                 // ~0.9 s pause after speaking: done
+                if (!speech && secs >= waitSeconds) break;           // never started talking
+                if (secs >= maxSeconds) break;
+            }
+            res.Speech = speech; res.SpeechSeconds = speechFrames / 50.0;
+            res.Noise = noise; res.Loudest = loudest; res.Threshold = threshold;
+        }
+        catch (Exception ex) { Log.Write("clip name: mic recording failed (" + ex.Message + ")"); res.Speech = false; }
+        finally
+        {
+            try { if (client != null) client.Stop(); } catch { }
+            foreach (var c in new object[] { capture, client, device }) try { if (c != null) Marshal.ReleaseComObject(c); } catch { }
+        }
+        res.Samples = mono.ToArray();
+        return res;
+    }
+}
+
+// Runs whisper.cpp's command-line tool on a recording. Below-normal priority, a few threads, about a second.
+static class Whisper
+{
+    public static string Transcribe(Config cfg, short[] samples, int rate, string prompt)
+    {
+        string wav = Path.Combine(Path.GetTempPath(), "GamingAutomation-clipname.wav");
+        try
+        {
+            using (var w = new BinaryWriter(File.Create(wav)))
+            {
+                w.Write(Encoding.ASCII.GetBytes("RIFF")); w.Write(36 + samples.Length * 2); w.Write(Encoding.ASCII.GetBytes("WAVEfmt "));
+                w.Write(16); w.Write((short)1); w.Write((short)1); w.Write(rate); w.Write(rate * 2); w.Write((short)2); w.Write((short)16);
+                w.Write(Encoding.ASCII.GetBytes("data")); w.Write(samples.Length * 2);
+                foreach (var s in samples) w.Write(s);
+            }
+            string args = "-m \"" + cfg.WhisperModel + "\" -f \"" + wav + "\" -t " + cfg.WhisperThreads + " -l en -nt -np";
+            if (!string.IsNullOrEmpty(prompt)) args += " --prompt \"" + prompt.Replace("\"", "'") + "\"";
+            var psi = new ProcessStartInfo(cfg.WhisperExe, args)
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8, WorkingDirectory = Path.GetDirectoryName(cfg.WhisperExe)
+            };
+            using (var p = Process.Start(psi))
+            {
+                try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
+                p.ErrorDataReceived += delegate { };   // drain its progress output so it can't block
+                p.BeginErrorReadLine();
+                var output = p.StandardOutput.ReadToEndAsync();
+                if (!p.WaitForExit(30000)) { try { p.Kill(); } catch { } Log.Write("clip name: whisper took too long, stopped"); return null; }
+                return output.Result.Trim();
+            }
+        }
+        catch (Exception ex) { Log.Write("clip name: whisper failed (" + ex.Message + ")"); return null; }
+        finally { try { File.Delete(wav); } catch { } }
+    }
 }
 
 // ---------------------------------------------------------------- popups
@@ -1615,6 +2476,7 @@ static class Sound
     public static void ToDesktop() { Play(new[] { 988.0, 784.0, 587.0 }, 70); }        // OBS switched game -> desktop scene
     public static void Routes()  { Play(new[] { 523.0, 659.0, 523.0, 659.0 }, 55); }   // ExitLag told to restart its routes
     public static void MicProblem() { Play(new[] { 440.0, 330.0 }, 150); }             // OBS isn't hearing the mic
+    public static void NameHeard() { Play(new[] { 1047.0, 1319.0 }, 45); }             // clip name heard, Discord unmuted
 
     // Clip saved: a short bell (two bright partials with a quick exponential decay).
     public static double ClipVolume = 0.35;

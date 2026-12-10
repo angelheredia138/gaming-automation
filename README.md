@@ -6,6 +6,8 @@ A small Windows tray app that automates the routine stuff before and during gami
 - **Pulsar mouse polling rate** switches to **4000 Hz (or 2000 Hz) when a game starts** and back to **1000 Hz when it closes**, plus a hotkey to toggle it.
 - **OBS scenes switch by themselves**: game scene while a game is in front, a desktop scene (with desktop audio on) when you're on the desktop or alt-tabbed.
 - **Audio cues** instead of popups mid-game: clip-saved ding, scene-switch chime, low-battery and problem tones.
+- **Clips named by voice**: say a name after the clip ding and the file is renamed to it. Discord mutes you meanwhile.
+- **Clips on the PC Hub**: a toast with the clip's thumbnail and name, and a Clips sheet to star, rename again or undo a name.
 - **Watchdogs** for the things that silently break: OBS crashing (restarted automatically), ExitLag not signed in, OBS not hearing the mic, a clip that didn't finish saving, mouse battery low.
 
 It never takes focus or draws over a fullscreen game. Everything is one ~50 KB exe built from a single C# file with the compiler that ships with Windows. There's nothing to install and no runtime to download.
@@ -28,6 +30,8 @@ It never takes focus or draws over a fullscreen game. Everything is one ~50 KB e
 | **OBS scenes** | Over OBS's built-in websocket: game window in front → your game scene, *Desktop Audio* muted. Anything else → **Desktop** scene (main-monitor capture via Windows Graphics Capture, created automatically), *Desktop Audio* on. Going back to the desktop has to hold for 1.5 s, so quick alt-tabs don't flicker. When a game's window comes to the front, the *Game Capture* source is pointed at that game (capture specific window, matched by exe). OBS's "any fullscreen application" mode misses borderless-fullscreen games like Deadlock. |
 | **Game launch safety** | While a game and its anti-cheat start up, the app keeps out of the way. OBS goes to the game scene the moment the game process appears, so screen capture is off before the game sets up its display. The mouse switch waits 20 s. Alt-tab desktop switching and the mic check start once the game is *ready*: its window has been in front for 10 s in a row (or 2 min after launch if you never tab in). (Added after a full-system freeze at a VALORANT launch; see below.) |
 | **Clip ding** | It watches OBS's recording folder. A new `Replay…` file means OBS started saving: **ding**. If the file never finishes or ends up empty: low tone. |
+| **Clip naming by voice** | Right after the clip ding, the app records your mic (OBS's mic device) for a few seconds. Say a name, optionally ending with "period"; when you pause (~1 s), [whisper.cpp](https://github.com/ggml-org/whisper.cpp) turns it into text on the CPU at below-normal priority (about 1.5 s). Once OBS has finished writing the clip, it's renamed `Replay <date> - <name>.mp4`; `ClipNameReadBack=true` has Windows' voice read the name back (off here: the PC Hub toast shows it). Say nothing within 3 s, or say "cancel", and the clip keeps its name. While it listens, the [PC Hub](https://github.com/angelheredia138/pc-hub) agent self-mutes you in Discord, only if you're in a call and weren't muted already, and unmutes you after. Without the agent, Discord isn't touched. In-game voice chat (VALORANT's own) isn't muted. `ClipNameWords=` lists words whisper should expect (agents, maps, weapons). |
+| **Clips on the PC Hub** | With the [PC Hub](https://github.com/angelheredia138/pc-hub) agent running, the app keeps a link to it open and shares its newest 20 clips. The hub shows a toast as you clip ("Say a name…" with a countdown, then the thumbnail and the name it heard, with **Retry** and **Undo**), and a Clips sheet with every recent clip. **Star** moves the clip into a `Starred` folder inside the clip folder (unstar moves it back); **Retry** listens again (ding, Discord mute) and renames from the original name; **Undo** puts the original `Replay <date>.mp4` back. `ClipsOnHub=false` turns the link off. |
 | **Mic watchdog** | Fixes a known OBS quirk: the mic is selected but OBS receives nothing until you switch the device to *Default* and back. The app compares Windows' mic level with OBS's mic meter. If Windows hears the mic but OBS reads exactly zero for ~4 s, it does that Default-and-back switch for you, and warns if that doesn't help. A deliberately muted mic (in OBS, in Windows, or on the mic itself) reads zero in Windows too, so it never warns. |
 | **ExitLag** | Checks that ExitLag is running and has a saved login: it looks for a token entry in ExitLag's local database and never reads its value. If you're signed out, you get a warning tone. |
 | **ExitLag route restart** | ExitLag has a built-in *"Shortcut to restart all connections"* (Settings → General, internally "Tunnel Kick"). It closes the game's connections so they reconnect over fresh routes. Set it to e.g. **F8** and press it in game. The app reads that key from ExitLag's settings and plays a chime when you press it; the tray menu item presses it for you from the desktop. The app never presses it during play, because Windows blocks a program from pressing keys into an admin-level game. |
@@ -49,6 +53,8 @@ Right-click for status (game, mouse, battery, ExitLag, OBS scene, mic) and toggl
 | Three falling notes | ExitLag not signed in / not running |
 | Two falling notes | OBS isn't hearing your mic (even after the automatic reset) |
 | Two quick alternating notes, twice | ExitLag restart key pressed: routes restarting |
+| Two quick high notes (then a voice reading the name, with `ClipNameReadBack=true`) | A clip name was heard, Discord is unmuted, the clip is being renamed |
+| Single low tone after a clip name | The name couldn't be used (whisper heard nothing usable, or "cancel"), or the rename failed |
 
 ### Popups
 
@@ -68,6 +74,7 @@ Requirements: Windows 10/11 (the .NET Framework 4.8 it uses is built in), OBS St
    ```
    Approve the one admin prompt. It builds the exe, creates both startup tasks, turns on OBS's websocket, and starts the tray app. If OBS lives somewhere unusual, add `-ObsPath "D:\path\to\obs64.exe"`.
 4. Edit `GamingAutomation.ini` to match your games, scene names and hotkey. Then use tray icon → **Restart (reload settings)**.
+5. Optional, for naming clips by voice: from the [whisper.cpp releases](https://github.com/ggml-org/whisper.cpp/releases), unzip `whisper-bin-x64.zip` into `tools\whisper\bin` (so `tools\whisper\bin\Release\whisper-cli.exe` exists), and put [`ggml-base.en.bin`](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin) (~150 MB) in `tools\whisper\models`. Without them, clip naming switches itself off. To mute Discord while you name a clip, install the [PC Hub](https://github.com/angelheredia138/pc-hub) agent.
 
 If Windows Firewall asks whether OBS may use the network when its websocket starts, you can click **Cancel**. The tray app connects from the same PC, which the firewall doesn't block.
 
@@ -90,6 +97,7 @@ To uninstall, delete the two scheduled tasks (`GamingAutomation - OBS`, `GamingA
 GamingAutomation.exe polling get | 1000 | 2000 | 4000 | toggle | battery
 GamingAutomation.exe micdebug     # 10 s of Windows vs OBS mic levels, side by side
 GamingAutomation.exe micreset     # run the mic fix once, then micdebug
+GamingAutomation.exe nametest     # ding, listen for a clip name (Discord muted), log what whisper heard; renames nothing
 GamingAutomation.exe popuptest    # popup focus test + fullscreen detection test
 GamingAutomation.exe gametest     # waits for VALORANT in front, forces 3 popups over it, checks focus is kept
 ```
